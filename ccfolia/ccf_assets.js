@@ -7,7 +7,7 @@
   const IMG = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
   const VIDEO = /\.(mp4|webm|mov|m4v|ogv)$/i;
   const DOC = /\.(pdf|txt|html?|md|docx?)$/i;
-  const NONE = '__none__', ALL = '*', PAGE_SIZE = 80;
+  const NONE = '__none__', ALL = '*';
   const norm = p => String(p || '').replace(/\//g, '\\').toLowerCase();
   const baseName = p => (window.WebBridge && WebBridge.isAssetRef(p)) ? WebBridge.assetBasename(p) : ((typeof path !== 'undefined' && path) ? path.basename(p || '') : String(p || '').split(/[\\/]/).pop());
   const isDocEntry = (name, type, p) => type === 'pdf' || type === 'doc' || DOC.test(String(name || '')) || (p ? DOC.test(baseName(p)) : false);
@@ -162,16 +162,21 @@
     return out;
   }
 
+  const getIpc = () => (IS_ELECTRON && CCF.electron && CCF.electron.ipcRenderer) ? CCF.electron.ipcRenderer : null;
+
   const EMPTY_TAGS = Object.freeze({ title: '', artist: '', album: '', genre: '', comment: '', folder: '', tags: [], tagStrings: [], blob: '' });
   /** 解析済みキャッシュだけを参照（ファイルI/Oなし）。未解析なら空の結果を返す */
   function peekTags(p) { if (!p || !IS_ELECTRON) return EMPTY_TAGS; return tagCache.get(norm(p)) || EMPTY_TAGS; }
   const hasTags = p => !!p && tagCache.has(norm(p));
   const tagCache = new Map();
-  /** { title, artist, album, genre, comment, folder, tags:[{k,v}], tagStrings:string[], blob } */
-  function tagsOf(p) {
-    if (!p || !IS_ELECTRON) return { title: '', artist: '', album: '', genre: '', comment: '', folder: '', tags: [], tagStrings: [], blob: '' };
-    const key = norm(p); if (tagCache.has(key)) return tagCache.get(key);
-    const t = AUDIO.test(p) ? readId3(p) : { title: '', artist: '', album: '', genre: '', comment: '' };
+
+  function buildTagResult(p, rawId3, storeCache) {
+    const t = Object.assign({ title: '', artist: '', album: '', genre: '', comment: '' }, rawId3 || {});
+    t.title = M.cleanTagValue(t.title || '');
+    t.artist = M.cleanTagValue(t.artist || '');
+    t.album = M.cleanTagValue(t.album || '');
+    t.genre = String(t.genre || '');
+    t.comment = M.isJunkTag(t.comment || '') ? '' : String(t.comment || '').trim();
     t.folder = M.cleanTagValue(path.basename(path.dirname(p)));
     const tags = [], seen = new Set();
     const push = (k, raw) => {
@@ -186,12 +191,97 @@
     t.tags = tags;
     t.tagStrings = tags.map(x => x.v);
     t.blob = [path.basename(p), t.title, t.artist, t.album, t.genre, t.comment, t.folder, ...t.tagStrings].filter(Boolean).join(' ').toLowerCase();
-    tagCache.set(key, t); return t;
+    if (storeCache !== false) tagCache.set(norm(p), t);
+    return t;
+  }
+
+  /** Electron環境ではメインプロセスIPC（taku:read-audio-id3-batch）で非同期一括解析し tagCache へ格納する */
+  async function readAudioId3BatchAsync(filePaths) {
+    if (!IS_ELECTRON) return {};
+    const list = Array.isArray(filePaths) ? filePaths : [];
+    const targets = [], seen = new Set();
+    for (const p of list) {
+      if (typeof p !== 'string' || !p || !AUDIO.test(p)) continue;
+      const k = norm(p);
+      if (seen.has(k) || tagCache.has(k)) continue;
+      seen.add(k);
+      targets.push(p);
+    }
+    if (!targets.length) return {};
+    const ipc = getIpc();
+    const resMap = {};
+    if (ipc) {
+      for (let i = 0; i < targets.length; i += 50) {
+        const chunk = targets.slice(i, i + 50);
+        try {
+          const rawMap = await ipc.invoke('taku:read-audio-id3-batch', chunk);
+          if (rawMap && typeof rawMap === 'object') {
+            for (const fp of chunk) {
+              resMap[fp] = buildTagResult(fp, rawMap[fp] || null, true);
+            }
+          }
+        } catch (e) {
+          if (typeof logSoft === 'function') logSoft('readAudioId3BatchIpc', e);
+        }
+      }
+      return resMap;
+    }
+    // 非IPC環境フォールバック
+    for (const fp of targets) {
+      resMap[fp] = buildTagResult(fp, readId3(fp), true);
+    }
+    return resMap;
+  }
+
+  const pendingAudioTagPaths = new Set();
+  let audioTagFlushTimer = null;
+  let audioTagInFlight = false;
+  function queueAudioTagRead(p) {
+    if (!IS_ELECTRON || !p || !AUDIO.test(p) || tagCache.has(norm(p))) return;
+    if (!getIpc()) return;
+    pendingAudioTagPaths.add(p);
+    if (audioTagFlushTimer || audioTagInFlight) return;
+    audioTagFlushTimer = setTimeout(async () => {
+      audioTagFlushTimer = null;
+      if (audioTagInFlight || !pendingAudioTagPaths.size) return;
+      audioTagInFlight = true;
+      try {
+        const batch = [...pendingAudioTagPaths].slice(0, 50);
+        batch.forEach(x => pendingAudioTagPaths.delete(x));
+        const res = await readAudioId3BatchAsync(batch);
+        if (res && Object.keys(res).length) {
+          unifiedCache.clear();
+          try { if (window.CommonAssets && typeof window.CommonAssets.invalidate === 'function') window.CommonAssets.invalidate(); } catch (_) { }
+          try { window.dispatchEvent(new CustomEvent('ccf-audio-tags-updated', { detail: { count: Object.keys(res).length } })); } catch (_) { }
+          try { refreshModal(); } catch (_) { }
+        }
+      } finally {
+        audioTagInFlight = false;
+        if (pendingAudioTagPaths.size) queueAudioTagRead([...pendingAudioTagPaths][0]);
+      }
+    }, 30);
+  }
+
+  /** { title, artist, album, genre, comment, folder, tags:[{k,v}], tagStrings:string[], blob } */
+  function tagsOf(p) {
+    if (!p || !IS_ELECTRON) return { title: '', artist: '', album: '', genre: '', comment: '', folder: '', tags: [], tagStrings: [], blob: '' };
+    const key = norm(p); if (tagCache.has(key)) return tagCache.get(key);
+    if (AUDIO.test(p) && getIpc()) {
+      queueAudioTagRead(p);
+      return buildTagResult(p, null, false);
+    }
+    const t = AUDIO.test(p) ? readId3(p) : { title: '', artist: '', album: '', genre: '', comment: '' };
+    return buildTagResult(p, t, true);
   }
   const KLABEL = { genre: '🎼', artist: '🎤', comment: '💬', folder: '📁', custom: '🏷️' };
   const customBadges = arr => M.cleanTagList(arr).map(v => `<span class="ccf-tagbadge k-custom" data-tagv="${esc(v)}" title="タグ：${esc(v)}（クリックで絞り込み）">🏷️ ${esc(v)}</span>`).join('');
   const tagBadges = (p, extra, peekOnly) => {
-    const id3 = IS_ELECTRON && p && AUDIO.test(p) ? (peekOnly ? peekTags(p) : tagsOf(p)).tags.map(t => `<span class="ccf-tagbadge k-${t.k}" data-tagv="${esc(t.v)}" title="${esc(t.k)}：${esc(t.v)}（クリックで絞り込み）">${KLABEL[t.k] || '🏷️'} ${esc(t.v)}</span>`).join('') : '';
+    let id3 = '';
+    if (IS_ELECTRON && p && AUDIO.test(p)) {
+      const info = (peekOnly || getIpc()) ? peekTags(p) : tagsOf(p);
+      if (!peekOnly && getIpc() && !hasTags(p)) queueAudioTagRead(p);
+      id3 = info.tags.map(t => `<span class="ccf-tagbadge k-${t.k}" data-tagv="${esc(t.v)}" title="${esc(t.k)}：${esc(t.v)}（クリックで絞り込み）">${KLABEL[t.k] || '🏷️'} ${esc(t.v)}</span>`).join('');
+    }
     return id3 + customBadges(extra);
   };
 
@@ -227,13 +317,124 @@
   const unifiedCache = new Map();
   const existsCache = new Map();
   const localFileMapCache = new Map();
+  const localFileMapPending = new Map();
   const watchEntriesCache = new Map(); // normRoot -> { at, byDedupKey, entries }
+  const watchEntriesPending = new Map();
   const inferredWatchRootsCache = { at: 0, scenCount: -1, roots: [] };
-  const WATCH_CACHE_TTL_MS = 10 * 60 * 1000;
-  function pathExistsCached(p) {
+  const WATCH_CACHE_TTL_MS = 30 * 60 * 1000;
+  const LOCAL_MAP_TTL_MS = 30 * 60 * 1000;
+  const DOC_SCAN_RE = /\.(pdf|txt|md|markdown|html?|docx)$/i;
+
+  let localScanNotifyTimer = null;
+  const localScanNotifyKeys = new Set();
+  function notifyLocalScanUpdated(key) {
+    if (key != null) localScanNotifyKeys.add(String(key));
+    if (localScanNotifyTimer) return;
+    localScanNotifyTimer = setTimeout(() => {
+      localScanNotifyTimer = null;
+      const keys = [...localScanNotifyKeys];
+      localScanNotifyKeys.clear();
+      if (keys.length) keys.forEach(k => unifiedCache.delete(k));
+      else unifiedCache.clear();
+      try { window.dispatchEvent(new CustomEvent('ccf-local-scan-updated', { detail: { keys } })); } catch (_) { }
+      try { if (document.querySelector('.ccf-am-ov')) refreshModal(); } catch (_) { }
+    }, 60);
+  }
+
+  function markPathsExist(paths, val) {
+    const flag = val !== false;
+    for (const p of (paths || [])) {
+      if (typeof p === 'string' && p) existsCache.set(norm(p), flag);
+    }
+  }
+
+  async function primePathExistsBatch(paths) {
+    const out = {};
+    if (!IS_ELECTRON) return out;
+    const list = Array.isArray(paths) ? paths : [];
+    const uncached = [], seen = new Set();
+    for (const p of list) {
+      if (typeof p !== 'string' || !p || isCloudOrVirtualPath(p)) continue;
+      const k = norm(p);
+      if (existsCache.has(k)) {
+        out[p] = existsCache.get(k);
+        continue;
+      }
+      if (seen.has(k)) continue;
+      seen.add(k);
+      uncached.push(p);
+    }
+    if (!uncached.length) return out;
+    const ipc = getIpc();
+    if (ipc) {
+      try {
+        const res = await ipc.invoke('taku:paths-exists-batch', uncached);
+        if (res && typeof res === 'object') {
+          for (const p of uncached) {
+            const ok = !!res[p];
+            existsCache.set(norm(p), ok);
+            out[p] = ok;
+          }
+        }
+      } catch (e) {
+        if (typeof logSoft === 'function') logSoft('primePathExistsBatch', e);
+      }
+      return out;
+    }
+    if (typeof fs !== 'undefined' && fs) {
+      for (const p of uncached) {
+        let ok = false;
+        try { ok = fs.existsSync(p); } catch (_) { ok = false; }
+        existsCache.set(norm(p), ok);
+        out[p] = ok;
+      }
+    }
+    return out;
+  }
+
+  const pendingExistsBatch = new Set();
+  const pendingExistsExpected = new Map();
+  let existsBatchTimer = null;
+  let existsBatchInFlight = false;
+  function queuePathExistsCheck(p, assumedVal) {
+    if (!IS_ELECTRON || !p || isCloudOrVirtualPath(p)) return;
+    const k = norm(p);
+    if (existsCache.has(k)) return;
+    pendingExistsBatch.add(p);
+    if (!pendingExistsExpected.has(k)) pendingExistsExpected.set(k, !!assumedVal);
+    if (existsBatchTimer || existsBatchInFlight) return;
+    existsBatchTimer = setTimeout(async () => {
+      existsBatchTimer = null;
+      if (existsBatchInFlight || !pendingExistsBatch.size) return;
+      existsBatchInFlight = true;
+      try {
+        const batch = [...pendingExistsBatch].slice(0, 200);
+        batch.forEach(x => pendingExistsBatch.delete(x));
+        const res = await primePathExistsBatch(batch);
+        let changed = false;
+        for (const bp of batch) {
+          const bk = norm(bp);
+          const expected = pendingExistsExpected.get(bk);
+          pendingExistsExpected.delete(bk);
+          if (expected !== undefined && !!res[bp] !== expected) changed = true;
+        }
+        if (changed) notifyLocalScanUpdated(null);
+      } finally {
+        existsBatchInFlight = false;
+        if (pendingExistsBatch.size) queuePathExistsCheck([...pendingExistsBatch][0], true);
+      }
+    }, 20);
+  }
+
+  function pathExistsCached(p, opts) {
     if (!p || !IS_ELECTRON) return true;
     const k = norm(p);
     if (existsCache.has(k)) return existsCache.get(k);
+    if (getIpc()) {
+      const defVal = (opts && opts.defaultVal !== undefined) ? !!opts.defaultVal : true;
+      queuePathExistsCheck(p, defVal);
+      return defVal;
+    }
     let ok = false;
     try { ok = fs.existsSync(p); } catch (_) { ok = false; }
     existsCache.set(k, ok);
@@ -359,21 +560,9 @@
     inferred.forEach(pushRoot);
     return out;
   }
-  function getWatchRootDedupMap(watchRoot) {
-    if (!watchRoot || !pathExistsCached(watchRoot)) return null;
-    if (!CCF.dnd || typeof CCF.dnd.discoverScenarioEntries !== 'function') return null;
-    if (typeof window === 'undefined' || typeof window.getScenarioDedupKey !== 'function') return null;
-    const normRoot = norm(watchRoot);
-    const now = Date.now();
-    const cached = watchEntriesCache.get(normRoot);
-    if (cached && (now - cached.at) < WATCH_CACHE_TTL_MS) {
-      return cached.byDedupKey;
-    }
+  function buildDedupMapFromEntries(entries) {
     const byDedupKey = new Map();
-    let entries = [];
-    try {
-      entries = CCF.dnd.discoverScenarioEntries(watchRoot, { maxDepth: 7, isWatchRoot: true }) || [];
-    } catch (_) { entries = []; }
+    if (typeof window === 'undefined' || typeof window.getScenarioDedupKey !== 'function') return byDedupKey;
     const rankEntry = ent => ent && ent.dir ? 3 : (ent && ent.type === 'zip' ? 1 : 2);
     const registerKey = (rawTitle, ent) => {
       const dk = window.getScenarioDedupKey(rawTitle);
@@ -383,7 +572,7 @@
         byDedupKey.set(dk, ent);
       }
     };
-    for (const ent of entries) {
+    for (const ent of (entries || [])) {
       if (!ent || !ent.p) continue;
       const bn = path.basename(ent.p);
       const baseTitle = ent.dir ? bn : bn.replace(/\.(?:pdf|zip|txt|md|markdown|html?|docx?)$/i, '');
@@ -395,6 +584,208 @@
         } catch (_) { }
       }
     }
+    return byDedupKey;
+  }
+
+  function discoverScenarioEntriesFromScanList(rootDir, scanList, opts) {
+    const dnd = CCF.dnd;
+    const maxDepth = Math.min(7, Math.max(1, Number((opts && opts.maxDepth) || 7)));
+    const isWatchRoot = !!(opts && opts.isWatchRoot);
+    const initMeta = {
+      system: (opts && opts.inheritedSystem) || '',
+      playerCount: (opts && opts.inheritedPlayerCount) || '',
+      lostRate: (opts && opts.inheritedLostRate) || '',
+      tags: Array.isArray(opts && opts.inheritedTags) ? opts.inheritedTags.slice() : []
+    };
+    const isIgnored = n => (dnd && typeof dnd.isIgnoredFsName === 'function')
+      ? dnd.isIgnoredFsName(n)
+      : (!String(n || '') || String(n).startsWith('.') || n === '__MACOSX' || n === 'node_modules' || n === '_TRPG_Data' || n === 'desktop.ini' || n === 'Thumbs.db');
+    const isOld = n => (dnd && typeof dnd.isOldVersionName === 'function') ? dnd.isOldVersionName(n) : isOldVersionAsset(n);
+    const filterLatest = arr => (dnd && typeof dnd.filterLatestVersionEntries === 'function') ? dnd.filterLatestVersionEntries(arr) : arr;
+    const isCatDir = n => (dnd && typeof dnd.isCategoryFolderName === 'function') ? dnd.isCategoryFolderName(n) : isCategoryDirForRootInfer(n);
+    const isPureAsset = n => (dnd && typeof dnd.isPureGenericAssetDir === 'function') ? dnd.isPureGenericAssetDir(n) : false;
+    const mergeMeta = (meta, nm) => (dnd && typeof dnd.mergeInheritedMeta === 'function') ? dnd.mergeInheritedMeta(meta, nm) : meta;
+
+    const rootAbs = path.resolve(rootDir);
+    const rootNode = { name: path.basename(rootAbs), full: rootAbs, mtime: 0, dirs: new Map(), files: [] };
+    for (const it of (scanList || [])) {
+      if (!it || !it.relPath || !it.name) continue;
+      if (isIgnored(it.name) || isOld(it.name)) continue;
+      const parts = String(it.relPath).split(/[\\/]/).filter(Boolean);
+      if (!parts.length) continue;
+      let cur = rootNode;
+      let skipBranch = false;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i];
+        if (isIgnored(seg) || isOld(seg)) { skipBranch = true; break; }
+        if (!cur.dirs.has(seg)) {
+          cur.dirs.set(seg, { name: seg, full: path.join(cur.full, seg), mtime: 0, dirs: new Map(), files: [] });
+        }
+        cur = cur.dirs.get(seg);
+      }
+      if (skipBranch) continue;
+      const leaf = parts[parts.length - 1];
+      if (isIgnored(leaf) || isOld(leaf)) continue;
+      if (it.isDir) {
+        if (!cur.dirs.has(leaf)) {
+          cur.dirs.set(leaf, { name: leaf, full: it.path || path.join(cur.full, leaf), mtime: Number(it.mtimeMs || 0), dirs: new Map(), files: [] });
+        } else {
+          const ex = cur.dirs.get(leaf);
+          if (it.mtimeMs) ex.mtime = Number(it.mtimeMs || 0);
+        }
+      } else {
+        cur.files.push({ name: leaf, full: it.path || path.join(cur.full, leaf), mtime: Number(it.mtimeMs || 0), isDir: false });
+      }
+    }
+
+    const SCN_FILE_RE = (dnd && dnd.CHILD_SCENARIO_FILE_RE) ? dnd.CHILD_SCENARIO_FILE_RE : /\.(?:pdf|txt|docx?|md|markdown|html?|zip)$/i;
+    const nodeHasScenarioFiles = (node, depth) => {
+      if (!node || depth > 2) return false;
+      for (const f of node.files) {
+        if (f && SCN_FILE_RE.test(f.name)) return true;
+      }
+      if (depth < 2) {
+        for (const [dn, child] of node.dirs.entries()) {
+          if (isIgnored(dn) || isOld(dn)) continue;
+          if (nodeHasScenarioFiles(child, depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+
+    const out = [];
+    const walkNode = (node, inheritedMeta, depth) => {
+      const rawEntries = [];
+      for (const child of node.dirs.values()) {
+        rawEntries.push({ name: child.name, isDir: true, full: child.full, mtime: child.mtime || 0 });
+      }
+      for (const f of node.files) {
+        rawEntries.push({ name: f.name, isDir: false, full: f.full, mtime: f.mtime || 0 });
+      }
+      const kept = filterLatest(rawEntries);
+      const dirNames = kept.filter(x => x.isDir).map(x => x.name).sort((a, b) => a.localeCompare(b, 'ja', { numeric: true }));
+      const fileNames = kept.filter(x => !x.isDir).map(x => x.name).sort((a, b) => a.localeCompare(b, 'ja', { numeric: true }));
+
+      const bn = node.name;
+      const catFlag = isCatDir(bn);
+      const atWatchRoot = isWatchRoot && depth === 0;
+      if (depth >= maxDepth) {
+        if (!catFlag && !atWatchRoot && (dirNames.length || fileNames.length)) {
+          out.push({
+            p: node.full, dir: true, type: 'dir',
+            inheritedSystem: inheritedMeta.system,
+            inheritedPlayerCount: inheritedMeta.playerCount,
+            inheritedLostRate: inheritedMeta.lostRate || '',
+            inheritedTags: inheritedMeta.tags.slice()
+          });
+        }
+        return;
+      }
+      const kind = (dnd && typeof dnd.classifyContainerEnhanced === 'function')
+        ? dnd.classifyContainerEnhanced({
+            name: bn, dirNames, fileNames, isWatchRoot: atWatchRoot,
+            childHasScenarioFn: dn => nodeHasScenarioFiles(node.dirs.get(dn), 0)
+          })
+        : ((atWatchRoot || catFlag) ? 'container' : ((dirNames.length || fileNames.length) ? 'scenario' : 'empty'));
+      if (kind === 'empty') return;
+      if (kind === 'scenario' && !catFlag && !atWatchRoot) {
+        out.push({
+          p: node.full, dir: true, type: 'dir',
+          inheritedSystem: inheritedMeta.system,
+          inheritedPlayerCount: inheritedMeta.playerCount,
+          inheritedLostRate: inheritedMeta.lostRate || '',
+          inheritedTags: inheritedMeta.tags.slice()
+        });
+        return;
+      }
+      const nextMeta = atWatchRoot ? inheritedMeta : mergeMeta(inheritedMeta, bn);
+      for (const dn of dirNames) {
+        if (isPureAsset(dn)) continue;
+        const child = node.dirs.get(dn);
+        if (child) walkNode(child, nextMeta, depth + 1);
+      }
+      for (const fn of fileNames) {
+        if (/\.zip$/i.test(fn)) {
+          out.push({
+            p: path.join(node.full, fn), dir: false, type: 'zip',
+            inheritedSystem: nextMeta.system,
+            inheritedPlayerCount: nextMeta.playerCount,
+            inheritedLostRate: nextMeta.lostRate || '',
+            inheritedTags: nextMeta.tags.slice()
+          });
+        } else if (/\.(?:pdf|txt|html?|md|docx?)$/i.test(fn) && !/^read\s*me\./i.test(fn)) {
+          out.push({
+            p: path.join(node.full, fn), dir: false, type: 'pdf',
+            inheritedSystem: nextMeta.system,
+            inheritedPlayerCount: nextMeta.playerCount,
+            inheritedLostRate: nextMeta.lostRate || '',
+            inheritedTags: nextMeta.tags.slice()
+          });
+        }
+      }
+    };
+    walkNode(rootNode, initMeta, 0);
+    return out;
+  }
+
+  async function refreshWatchRootDedupMapAsync(watchRoot) {
+    if (!watchRoot || !IS_ELECTRON) return null;
+    const normRoot = norm(watchRoot);
+    if (watchEntriesPending.has(normRoot)) return watchEntriesPending.get(normRoot);
+    const ipc = getIpc();
+    if (!ipc) return getWatchRootDedupMap(watchRoot);
+    const p = (async () => {
+      try {
+        const exRes = await primePathExistsBatch([watchRoot]);
+        if (!exRes[watchRoot]) {
+          const emptyMap = new Map();
+          watchEntriesCache.set(normRoot, { at: Date.now(), entries: [], byDedupKey: emptyMap });
+          return emptyMap;
+        }
+        const scanList = await ipc.invoke('taku:scan-dir-async', {
+          rootPath: watchRoot,
+          maxDepth: 7,
+          includeMeta: false,
+          includeDirs: true
+        });
+        const entries = discoverScenarioEntriesFromScanList(watchRoot, Array.isArray(scanList) ? scanList : [], { maxDepth: 7, isWatchRoot: true });
+        markPathsExist(entries.map(e => e && e.p).filter(Boolean), true);
+        const byDedupKey = buildDedupMapFromEntries(entries);
+        watchEntriesCache.set(normRoot, { at: Date.now(), entries, byDedupKey });
+        localFileMapCache.clear();
+        notifyLocalScanUpdated(null);
+        return byDedupKey;
+      } catch (e) {
+        if (typeof logSoft === 'function') logSoft('refreshWatchRootDedupMapAsync', e);
+        return null;
+      } finally {
+        watchEntriesPending.delete(normRoot);
+      }
+    })();
+    watchEntriesPending.set(normRoot, p);
+    return p;
+  }
+
+  function getWatchRootDedupMap(watchRoot) {
+    if (!watchRoot) return null;
+    if (typeof window === 'undefined' || typeof window.getScenarioDedupKey !== 'function') return null;
+    const normRoot = norm(watchRoot);
+    const now = Date.now();
+    const cached = watchEntriesCache.get(normRoot);
+    if (cached && (now - cached.at) < WATCH_CACHE_TTL_MS) {
+      return cached.byDedupKey;
+    }
+    if (getIpc()) {
+      void refreshWatchRootDedupMapAsync(watchRoot);
+      return cached ? cached.byDedupKey : null;
+    }
+    if (!pathExistsCached(watchRoot)) return null;
+    if (!CCF.dnd || typeof CCF.dnd.discoverScenarioEntries !== 'function') return null;
+    let entries = [];
+    try {
+      entries = CCF.dnd.discoverScenarioEntries(watchRoot, { maxDepth: 7, isWatchRoot: true }) || [];
+    } catch (_) { entries = []; }
+    const byDedupKey = buildDedupMapFromEntries(entries);
     watchEntriesCache.set(normRoot, { at: now, entries, byDedupKey });
     return byDedupKey;
   }
@@ -484,17 +875,9 @@
     if (bestEnt && bestEnt.p) return bestEnt.p;
     return '';
   }
-  function getScenarioLocalFileMap(key, sc) {
-    if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON || typeof fs === 'undefined' || !fs || typeof path === 'undefined' || !path || !sc) return null;
-    const watchRootsSig = getEffectiveScenarioWatchRoots().join('|');
-    const cacheKey = String(key || sc.id || '');
-    const cacheSig = `${String((sc && sc.sourcePath) || '')}|${watchRootsSig}`;
-    if (watchRootsSig || (sc && sc.sourcePath)) {
-      const cached = localFileMapCache.get(cacheKey);
-      if (cached && cached.sig === cacheSig) return cached.map;
-    }
-    const byName = new Map(), byStem = new Map();
-    const reg = (fp, fileName) => {
+  function registerScanItemsToLocalMap(byName, byStem, docFiles, scanItems, skipOld) {
+    const seenDoc = new Set(docFiles.map(d => norm(d.path)));
+    const reg = (fp, fileName, mtime) => {
       if (!fp || !fileName || /^~\$/.test(fileName)) return;
       const k1 = String(fileName).normalize('NFKC').trim().toLowerCase();
       const k2 = String(fileName).trim().toLowerCase();
@@ -504,6 +887,164 @@
       if (sk) {
         if (!byStem.has(sk)) byStem.set(sk, []);
         byStem.get(sk).push(fp);
+      }
+      if (DOC_SCAN_RE.test(fileName)) {
+        const nk = norm(fp);
+        if (!seenDoc.has(nk)) {
+          seenDoc.add(nk);
+          docFiles.push({ path: fp, name: fileName, mtime: Number(mtime || 0) });
+        }
+      }
+      existsCache.set(norm(fp), true);
+    };
+    const byFolder = new Map();
+    for (const it of (scanItems || [])) {
+      if (!it || !it.path || !it.name || it.isDir) continue;
+      if (it.name.startsWith('.') || /^~\$/.test(it.name)) continue;
+      const folder = String(it.folder || '');
+      if (skipOld) {
+        if (isOldVersionAsset(it.name)) continue;
+        if (folder) {
+          const segs = folder.split('/').filter(Boolean);
+          if (segs.some(seg => (M && M.isOldFolderName && M.isOldFolderName(seg)) || isOldVersionAsset(seg))) continue;
+        }
+      }
+      if (!byFolder.has(folder)) byFolder.set(folder, []);
+      byFolder.get(folder).push({ name: it.name, isDir: false, isFile: true, fp: it.path, mtime: Number(it.mtimeMs || 0) });
+    }
+    for (const arr of byFolder.values()) {
+      const kept = (skipOld && arr.length > 1) ? filterLatestAssets(arr) : arr;
+      for (const it of kept) reg(it.fp, it.name, it.mtime);
+    }
+    return reg;
+  }
+
+  async function refreshScenarioLocalFileMapAsync(cacheKey, sc, cacheSig) {
+    if (!IS_ELECTRON || !sc || !path) return null;
+    if (localFileMapPending.has(cacheKey)) return localFileMapPending.get(cacheKey);
+    const ipc = getIpc();
+    if (!ipc) return getScenarioLocalFileMap(cacheKey, sc);
+    const p = (async () => {
+      try {
+        const byName = new Map(), byStem = new Map(), docFiles = [];
+        const scDir = (typeof DATA_ROOT !== 'undefined' && DATA_ROOT && sc.id)
+          ? path.join(DATA_ROOT, 'scenarios', String(sc.id).replace(/[^\w-]/g, '_'))
+          : '';
+        const watchRoots = getEffectiveScenarioWatchRoots();
+        const checkPaths = [];
+        if (scDir) checkPaths.push(scDir);
+        if (sc.sourcePath && !isCloudOrVirtualPath(sc.sourcePath)) checkPaths.push(sc.sourcePath);
+        watchRoots.forEach(r => checkPaths.push(r));
+        const exMap = await primePathExistsBatch(checkPaths);
+
+        if (scDir && exMap[scDir]) {
+          try {
+            const scItems = await ipc.invoke('taku:scan-dir-async', { rootPath: scDir, maxDepth: 6, includeMeta: false, includeDirs: false });
+            registerScanItemsToLocalMap(byName, byStem, docFiles, Array.isArray(scItems) ? scItems : [], false);
+          } catch (_) { }
+        }
+
+        let resolvedSourcePath = (sc.sourcePath && !isCloudOrVirtualPath(sc.sourcePath) && exMap[sc.sourcePath]) ? sc.sourcePath : '';
+        if (!resolvedSourcePath && watchRoots.length) {
+          await Promise.all(watchRoots.map(r => exMap[r] ? refreshWatchRootDedupMapAsync(r) : Promise.resolve()));
+          const recovered = findScenarioSourceFromWatchRoot(sc);
+          if (recovered) {
+            const recEx = await primePathExistsBatch([recovered]);
+            if (recEx[recovered]) {
+              resolvedSourcePath = recovered;
+              sc.sourcePath = recovered;
+            }
+          }
+        }
+
+        if (resolvedSourcePath) {
+          let isFile = false, isDir = false, fMtime = 0;
+          try {
+            if (typeof fs !== 'undefined' && fs && fs.promises && fs.promises.stat) {
+              const st = await fs.promises.stat(resolvedSourcePath);
+              isFile = st.isFile();
+              isDir = st.isDirectory();
+              fMtime = Number(st.mtimeMs || 0);
+            }
+          } catch (_) { }
+          if (isFile) {
+            const reg = registerScanItemsToLocalMap(byName, byStem, docFiles, [], true);
+            reg(resolvedSourcePath, path.basename(resolvedSourcePath), fMtime);
+          } else if (isDir) {
+            try {
+              const srcItems = await ipc.invoke('taku:scan-dir-async', { rootPath: resolvedSourcePath, maxDepth: 6, includeMeta: true, includeDirs: false });
+              registerScanItemsToLocalMap(byName, byStem, docFiles, Array.isArray(srcItems) ? srcItems : [], true);
+            } catch (_) { }
+          }
+        }
+
+        const map = { byName, byStem, docFiles };
+        const watchRootsSig = getEffectiveScenarioWatchRoots().join('|');
+        const finalSig = `${String((sc && sc.sourcePath) || '')}|${watchRootsSig}`;
+        localFileMapCache.set(cacheKey, { sig: finalSig, at: Date.now(), map });
+        notifyLocalScanUpdated(cacheKey);
+        return map;
+      } catch (e) {
+        if (typeof logSoft === 'function') logSoft('refreshScenarioLocalFileMapAsync', e);
+        return null;
+      } finally {
+        localFileMapPending.delete(cacheKey);
+      }
+    })();
+    localFileMapPending.set(cacheKey, p);
+    return p;
+  }
+
+  async function getScenarioLocalFileMapAsync(key, sc) {
+    if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON || typeof path === 'undefined' || !path || !sc) return null;
+    const watchRootsSig = getEffectiveScenarioWatchRoots().join('|');
+    const cacheKey = String(key || sc.id || '');
+    const cacheSig = `${String((sc && sc.sourcePath) || '')}|${watchRootsSig}`;
+    const cached = localFileMapCache.get(cacheKey);
+    if (cached && cached.sig === cacheSig && (Date.now() - (cached.at || 0)) < LOCAL_MAP_TTL_MS) {
+      return cached.map;
+    }
+    if (getIpc()) {
+      return await refreshScenarioLocalFileMapAsync(cacheKey, sc, cacheSig);
+    }
+    return getScenarioLocalFileMap(key, sc);
+  }
+
+  function getScenarioLocalFileMap(key, sc) {
+    if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON || typeof path === 'undefined' || !path || !sc) return null;
+    const watchRootsSig = getEffectiveScenarioWatchRoots().join('|');
+    const cacheKey = String(key || sc.id || '');
+    const cacheSig = `${String((sc && sc.sourcePath) || '')}|${watchRootsSig}`;
+    const cached = localFileMapCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && cached.sig === cacheSig && (now - (cached.at || 0)) < LOCAL_MAP_TTL_MS) {
+      return cached.map;
+    }
+    if (getIpc()) {
+      void refreshScenarioLocalFileMapAsync(cacheKey, sc, cacheSig);
+      if (cached && cached.map) return cached.map;
+      return { byName: new Map(), byStem: new Map(), docFiles: [], _pending: true };
+    }
+    if (typeof fs === 'undefined' || !fs) return null;
+    const byName = new Map(), byStem = new Map(), docFiles = [];
+    const seenDoc = new Set();
+    const reg = (fp, fileName, mtime) => {
+      if (!fp || !fileName || /^~\$/.test(fileName)) return;
+      const k1 = String(fileName).normalize('NFKC').trim().toLowerCase();
+      const k2 = String(fileName).trim().toLowerCase();
+      if (k1 && !byName.has(k1)) byName.set(k1, fp);
+      if (k2 && !byName.has(k2)) byName.set(k2, fp);
+      const sk = stripAssetExt(fileName).normalize('NFKC').trim().toLowerCase();
+      if (sk) {
+        if (!byStem.has(sk)) byStem.set(sk, []);
+        byStem.get(sk).push(fp);
+      }
+      if (DOC_SCAN_RE.test(fileName)) {
+        const nk = norm(fp);
+        if (!seenDoc.has(nk)) {
+          seenDoc.add(nk);
+          docFiles.push({ path: fp, name: fileName, mtime: Number(mtime || 0) });
+        }
       }
     };
     const siblingBaseKey = (name, isDir) => {
@@ -556,7 +1097,7 @@
         if (it.isDir) {
           walk(it.fp, depth + 1, maxDepth, skipOld);
         } else if (it.isFile) {
-          reg(it.fp, it.name);
+          reg(it.fp, it.name, it.mtime);
         }
       }
     };
@@ -575,25 +1116,29 @@
     if (resolvedSourcePath && pathExistsCached(resolvedSourcePath)) {
       try {
         const st = fs.statSync(resolvedSourcePath);
-        if (st.isFile()) reg(resolvedSourcePath, path.basename(resolvedSourcePath));
+        if (st.isFile()) reg(resolvedSourcePath, path.basename(resolvedSourcePath), st.mtimeMs || 0);
         else if (st.isDirectory()) walk(resolvedSourcePath, 0, 6, true);
       } catch (_) { }
     }
-    const map = { byName, byStem };
+    const map = { byName, byStem, docFiles };
     if (watchRootsSig || (sc && sc.sourcePath)) {
       const finalSig = `${String((sc && sc.sourcePath) || '')}|${watchRootsSig}`;
-      localFileMapCache.set(cacheKey, { sig: finalSig, map });
+      localFileMapCache.set(cacheKey, { sig: finalSig, at: now, map });
     }
     return map;
   }
   function resolveScenarioLocalDocPath(scenarioId, fileNameOrPath) {
-    if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON || typeof fs === 'undefined' || !fs || typeof path === 'undefined' || !path) return '';
+    if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON || typeof path === 'undefined' || !path) return '';
     const raw = String(fileNameOrPath || '').trim();
     if (!raw) return '';
     const isMissingRef = /^missing-doc:\/\//i.test(raw);
     const isDocText = /^doc-text:\/\//i.test(raw);
-    if (!isMissingRef && !isDocText && !isCloudOrVirtualPath(raw) && pathExistsCached(raw)) {
-      try { if (fs.statSync(raw).isFile()) return raw; } catch (_) { }
+    if (!isMissingRef && !isDocText && !isCloudOrVirtualPath(raw) && pathExistsCached(raw, { defaultVal: false })) {
+      if (getIpc()) {
+        if (/\.[a-z0-9]{1,8}$/i.test(raw)) return raw;
+      } else if (typeof fs !== 'undefined' && fs) {
+        try { if (fs.statSync(raw).isFile()) return raw; } catch (_) { }
+      }
     }
     const sid = String(keyOr(scenarioId) || '');
     const sc = (sid && sid !== '_default') ? scenarioOf(sid) : null;
@@ -633,11 +1178,11 @@
         if (typeof DATA_ROOT !== 'undefined' && DATA_ROOT && d.rel) {
           try {
             const abs = path.resolve(DATA_ROOT, d.rel);
-            if (pathExistsCached(abs)) return abs;
+            if (pathExistsCached(abs, { defaultVal: false })) return abs;
           } catch (_) { }
         }
-        if (d.path && !isCloudOrVirtualPath(d.path) && pathExistsCached(d.path)) return d.path;
-        if (d.ref && !isCloudOrVirtualPath(d.ref) && pathExistsCached(d.ref)) return d.ref;
+        if (d.path && !isCloudOrVirtualPath(d.path) && pathExistsCached(d.path, { defaultVal: false })) return d.path;
+        if (d.ref && !isCloudOrVirtualPath(d.ref) && pathExistsCached(d.ref, { defaultVal: false })) return d.ref;
       }
     }
     const localMap = getScenarioLocalFileMap(String(sc.id), sc);
@@ -1076,6 +1621,81 @@
       if (box && box.rooms && box.rooms.length) { box.rooms[0].project = proj; box.rooms[0].updatedAt = Date.now(); CCF.ui.saveRoomContainer(key, box); }
     }
   }
+  const CLOUD_ASSET_URL_MAX = 400;
+  const cloudAssetUrlCache = new Map();
+  const cloudAssetPending = new Map();
+  function getCloudAssetBlobUrl(ref) {
+    if (!ref) return '';
+    const hit = cloudAssetUrlCache.get(ref);
+    if (hit) {
+      cloudAssetUrlCache.delete(ref);
+      cloudAssetUrlCache.set(ref, hit);
+      return hit;
+    }
+    return '';
+  }
+  function setCloudAssetBlobUrl(ref, blobUrl) {
+    if (!ref || !blobUrl) return;
+    if (cloudAssetUrlCache.has(ref)) {
+      const prev = cloudAssetUrlCache.get(ref);
+      cloudAssetUrlCache.delete(ref);
+      if (prev && prev !== blobUrl) { try { URL.revokeObjectURL(prev); } catch (_) { } }
+    } else if (cloudAssetUrlCache.size >= CLOUD_ASSET_URL_MAX) {
+      const oldestKey = cloudAssetUrlCache.keys().next().value;
+      const oldestVal = cloudAssetUrlCache.get(oldestKey);
+      cloudAssetUrlCache.delete(oldestKey);
+      if (oldestVal) { try { URL.revokeObjectURL(oldestVal); } catch (_) { } }
+    }
+    cloudAssetUrlCache.set(ref, blobUrl);
+  }
+  function fallbackAttrsFor(r) {
+    if (!r) return '';
+    const parts = [];
+    const nm = r.name || r.origName || '';
+    if (nm) parts.push(`data-fb-name="${esc(nm)}"`);
+    if (r.dataUrl) parts.push(`data-fb-data="${esc(r.dataUrl)}"`);
+    if (r.path && !/^cloud-asset:/i.test(String(r.path))) parts.push(`data-fb-path="${esc(r.path)}"`);
+    const cloudRef = (r.path && window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(r.path))
+      ? r.path
+      : (r.cloudSha ? ('cloud-asset://' + r.cloudSha + '/' + encodeURIComponent(r.origName || r.name || 'image')) : '');
+    if (cloudRef) parts.push(`data-fb-cloud="${esc(cloudRef)}"`);
+    return parts.join(' ');
+  }
+  function localAssetImgData(r) {
+    if (!r || r.type !== 'image' || r.missing) return { src: '', extra: '' };
+    const p = r.path || '';
+    const isIdbRef = !!(p && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(p));
+    const isCloudRef = !!(p && ((window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(p)) || /^cloud-asset:\/\//i.test(String(p))));
+    const isLocalReal = !!(typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && p && !isCloudOrVirtualPath(p) && !isIdbRef && pathExistsCached(p));
+    const du = String(r.dataUrl || '');
+    const duMissingLocally = !!(du.startsWith('@img:') && window.hasLocalImageHash && !window.hasLocalImageHash(du.slice(5)));
+
+    // 1. ローカル実ファイルが存在する path を最優先（@img: の実体が端末に無い場合も含む）
+    if (isLocalReal) {
+      const cached = (window.TakuLocalThumb && typeof window.TakuLocalThumb.getUrl === 'function') ? window.TakuLocalThumb.getUrl(p) : '';
+      if (cached) return { src: cached, extra: '' };
+      const src = fileUrl(p);
+      if (src) {
+        const needAttr = !window.TakuLocalThumb || !window.TakuLocalThumb.has(p);
+        return { src, extra: needAttr ? `data-thumb-path="${esc(p)}"` : '' };
+      }
+    }
+    // 2. dataUrl（@img: / data: / blob:）— ただし @img: が端末に無く cloud-asset:// が使える場合のみフォールバック属性を付与
+    if (du && !(duMissingLocally && isCloudRef && typeof window.cloudImagesReady !== 'undefined' && !window.cloudImagesReady)) {
+      return { src: du, extra: '' };
+    }
+    // 3. cloud-asset:// または cloudSha
+    if (isCloudRef) return { src: p, extra: '' };
+    if (r.cloudSha) return { src: 'cloud-asset://' + r.cloudSha + '/' + encodeURIComponent(r.origName || r.name || 'image'), extra: '' };
+    // 4. idb-asset://
+    if (isIdbRef) {
+      const peeked = (WebBridge.peekAssetUrl && WebBridge.peekAssetUrl(p)) || '';
+      if (peeked) return { src: peeked, extra: '' };
+      return { src: typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : '', extra: `data-idb-asset="${esc(p)}"` };
+    }
+    if (du) return { src: du, extra: '' };
+    return { src: p ? fileUrl(p) : '', extra: '' };
+  }
   function assetImgTag(src, cls, extra) {
     const s = String(src || '');
     const c = cls ? ` class="${cls}"` : '';
@@ -1086,24 +1706,79 @@
       return `<img${c} ${window.imgAttr(s)}${ex}>`;
     }
     if (window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(s)) {
+      const cached = getCloudAssetBlobUrl(s);
+      if (cached) return `<img${c} src="${esc(cached)}"${ex}>`;
       return `<img${c} src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}" data-cloud-asset="${esc(s)}"${ex}>`;
+    }
+    if (s && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(s)) {
+      const peeked = (WebBridge.peekAssetUrl && WebBridge.peekAssetUrl(s)) || '';
+      if (peeked) return `<img${c} src="${esc(peeked)}"${ex}>`;
+      return `<img${c} src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}" data-idb-asset="${esc(s)}"${ex}>`;
+    }
+    if (!s) {
+      return `<img${c} src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}"${ex}>`;
     }
     return `<img${c} src="${esc(s)}"${ex}>`;
   }
   async function fillCloudAssetsIn(container) {
-    if (!container || !window.CloudSync || !CloudSync.readCloudAssetBytes) return;
+    if (!container) return;
+    if (window.WebBridge && typeof WebBridge.getAssetUrl === 'function') {
+      for (const img of container.querySelectorAll('img[data-idb-asset]')) {
+        const ref = img.dataset.idbAsset;
+        if (!ref) continue;
+        try {
+          const url = await WebBridge.getAssetUrl(ref);
+          if (url && document.body.contains(img)) {
+            img.src = url;
+            img.removeAttribute('data-idb-asset');
+          } else if (!url && document.body.contains(img) && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+            window.TakuImgSelfHeal.handleError(img);
+          }
+        } catch (_) {
+          if (document.body.contains(img) && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+            window.TakuImgSelfHeal.handleError(img);
+          }
+        }
+      }
+    }
+    if (!window.CloudSync || !CloudSync.readCloudAssetBytes) return;
     for (const img of container.querySelectorAll('img[data-cloud-asset]')) {
       const ref = img.dataset.cloudAsset;
       if (!ref) continue;
-      try {
-        const u8 = await CloudSync.readCloudAssetBytes(ref, { download: true });
-        if (u8 && document.body.contains(img)) {
-          const parsed = CloudSync.parseCloudAssetRef(ref);
-          const mime = (window.WebBridge && parsed && WebBridge.mimeFromName(parsed.name)) || 'image/webp';
-          img.src = URL.createObjectURL(new Blob([u8], { type: mime }));
+      const cached = getCloudAssetBlobUrl(ref);
+      if (cached) {
+        if (img.isConnected) {
+          img.src = cached;
           img.removeAttribute('data-cloud-asset');
         }
-      } catch (_) {}
+        continue;
+      }
+      try {
+        let p = cloudAssetPending.get(ref);
+        if (!p) {
+          p = (async () => {
+            const u8 = await CloudSync.readCloudAssetBytes(ref, { download: true });
+            if (!u8) return '';
+            const parsed = CloudSync.parseCloudAssetRef(ref);
+            const mime = (window.WebBridge && parsed && WebBridge.mimeFromName(parsed.name)) || 'image/webp';
+            const url = URL.createObjectURL(new Blob([u8], { type: mime }));
+            setCloudAssetBlobUrl(ref, url);
+            return url;
+          })().finally(() => { cloudAssetPending.delete(ref); });
+          cloudAssetPending.set(ref, p);
+        }
+        const url = await p;
+        if (url && document.body.contains(img)) {
+          img.src = url;
+          img.removeAttribute('data-cloud-asset');
+        } else if (!url && document.body.contains(img) && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+          window.TakuImgSelfHeal.handleError(img);
+        }
+      } catch (_) {
+        if (document.body.contains(img) && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+          window.TakuImgSelfHeal.handleError(img);
+        }
+      }
     }
   }
   function afterChange(key) {
@@ -1134,13 +1809,29 @@
 
   function itemTags(item) {
     const base = Array.isArray(item.customTags) ? item.customTags : [];
-    const id3 = (item.type === 'audio' && item.path && IS_ELECTRON) ? tagsOf(item.path).tagStrings : [];
+    let id3 = [];
+    if (item.type === 'audio' && item.path && IS_ELECTRON) {
+      if (getIpc()) {
+        id3 = peekTags(item.path).tagStrings;
+        if (!hasTags(item.path)) queueAudioTagRead(item.path);
+      } else {
+        id3 = tagsOf(item.path).tagStrings;
+      }
+    }
     const auto = [];
     if (item.category) auto.push(item.category);
     return M.cleanTagList([...base, ...id3, ...auto]);
   }
   function itemBlob(item) {
-    const id3Blob = (item.path && IS_ELECTRON && item.type === 'audio') ? tagsOf(item.path).blob : '';
+    let id3Blob = '';
+    if (item.path && IS_ELECTRON && item.type === 'audio') {
+      if (getIpc()) {
+        id3Blob = peekTags(item.path).blob;
+        if (!hasTags(item.path)) queueAudioTagRead(item.path);
+      } else {
+        id3Blob = tagsOf(item.path).blob;
+      }
+    }
     return [item.name, item.origName, item.category, item.path, ...itemTags(item), id3Blob].filter(Boolean).join(' ').toLowerCase();
   }
   function getUnifiedItems(key) {
@@ -1151,9 +1842,10 @@
     const ordSig = (a) => a.length ? `${a.length}:${a[0]}:${a[a.length - 1]}` : '0';
     const watchRoot = getEffectiveScenarioWatchRoot();
     const sig = (sc ? `${(sc.images && sc.images.length) || 0}:${(sc.docs && sc.docs.length) || 0}:${(sc.assetCatalog && sc.assetCatalog.length) || 0}:${sc.sourcePath || ''}:${ordSig(scOrd)}` : 'n') + '|' + `${(p.refs && p.refs.length) || 0}:${ordSig(pOrd)}|${watchRoot}`;
-    const cached = unifiedCache.get(key);
-    if (cached && cached.sig === sig && (!IS_ELECTRON || watchRoot || (sc && sc.sourcePath))) return cached.items;
     const localMap = getScenarioLocalFileMap(key, sc);
+    const isPendingLocal = !!(localMap && localMap._pending);
+    const cached = unifiedCache.get(key);
+    if (cached && cached.sig === sig && (!isPendingLocal || (cached.pending && (Date.now() - (cached.at || 0)) < 150)) && (!cached.pending || isPendingLocal) && (!IS_ELECTRON || watchRoot || (sc && sc.sourcePath))) return cached.items;
     const isLocalOk = fp => !!fp && (isCloudOrVirtualPath(fp) || !IS_ELECTRON || pathExistsCached(fp));
     const out = [];
     const byPath = new Map(), byName = new Map();
@@ -1198,11 +1890,12 @@
         const cat = normFolder(a.category), tags = M.cleanTagList(a.tags);
         const du = a.dataUrl || a.thumbRef || '';
         let imgPath = a.path || '';
-        if (imgPath && IS_ELECTRON && !isCloudOrVirtualPath(imgPath) && !pathExistsCached(imgPath)) {
-          const hit = findScenarioLocalPath(localMap, 'image', onm, a.name, baseName(imgPath));
+        if (IS_ELECTRON && (!imgPath || isCloudOrVirtualPath(imgPath) || !pathExistsCached(imgPath))) {
+          const hit = findScenarioLocalPath(localMap, 'image', onm, a.name, imgPath ? baseName(imgPath) : '');
           if (hit) imgPath = hit;
         }
-        const it = { uid: 'img:' + a.id, rawId: a.id, srcType: 'img', type: 'image', name: nm, origName: onm, path: imgPath, dataUrl: du, cloudSha: a.cloudSha || '', category: cat, customTags: tags, mtime: Number(a.mtime || a.addedAt || 0), addedOrder: idx++, missing: false, raw: a, mergedUids: ['img:' + a.id] };
+        const imgMissing = !!(IS_ELECTRON && imgPath && !isCloudOrVirtualPath(imgPath) && !pathExistsCached(imgPath) && !du && !a.cloudSha);
+        const it = { uid: 'img:' + a.id, rawId: a.id, srcType: 'img', type: 'image', name: nm, origName: onm, path: imgPath, dataUrl: du, cloudSha: a.cloudSha || '', category: cat, customTags: tags, mtime: Number(a.mtime || a.addedAt || 0), addedOrder: idx++, missing: imgMissing, raw: a, mergedUids: ['img:' + a.id] };
         it.tags = itemTags(it); it.blob = itemBlob(it);
         registerItem(it, false);
       });
@@ -1217,8 +1910,8 @@
       if (isDocEntry(rawRefNm, type, fp)) {
         const dType = /\.pdf$/i.test(rawRefNm || fp || '') ? 'pdf' : 'doc';
         let missing = (r.path && IS_ELECTRON && !r.cloudSha) ? !pathExistsCached(r.path) : false;
-        if (missing || (IS_ELECTRON && (!fp || (!isCloudOrVirtualPath(fp) && !pathExistsCached(fp))))) {
-          const hit = findScenarioLocalPath(localMap, dType, rawRefNm, r.origName, r.name, baseName(r.path));
+        if (IS_ELECTRON && (!fp || isCloudOrVirtualPath(fp) || !pathExistsCached(fp))) {
+          const hit = findScenarioLocalPath(localMap, dType, rawRefNm, r.origName, r.name, r.path ? baseName(r.path) : '');
           if (hit) { fp = hit; missing = false; }
         }
         const it = { uid: 'ref:' + r.id, rawId: r.id, srcType: 'ref', type: dType, name: dispRefNm, origName: rawRefNm, path: fp, dataUrl: '', cloudSha: r.cloudSha || '', category: '資料', customTags: M.cleanTagList(r.tags), mtime: Number(r.mtime || 0), addedOrder: idx++, missing, raw: r, mergedUids: ['ref:' + r.id] };
@@ -1229,8 +1922,8 @@
       const cat = normFolder(r.category), tags = M.cleanTagList(r.tags);
       const du = r.dataUrl || r.thumbRef || '';
       let missing = (r.path && IS_ELECTRON && !du && !r.cloudSha) ? !pathExistsCached(r.path) : false;
-      if (missing || (IS_ELECTRON && fp && !isCloudOrVirtualPath(fp) && !pathExistsCached(fp))) {
-        const hit = findScenarioLocalPath(localMap, type, rawRefNm, r.origName, r.name, baseName(r.path));
+      if (IS_ELECTRON && (!fp || isCloudOrVirtualPath(fp) || !pathExistsCached(fp))) {
+        const hit = findScenarioLocalPath(localMap, type, rawRefNm, r.origName, r.name, r.path ? baseName(r.path) : '');
         if (hit) { fp = hit; missing = false; }
       }
       const it = { uid: 'ref:' + r.id, rawId: r.id, srcType: 'ref', type, name: dispRefNm, origName: rawRefNm, path: fp, dataUrl: du, cloudSha: r.cloudSha || '', category: cat, customTags: tags, mtime: Number(r.mtime || 0), addedOrder: idx++, missing, raw: r, mergedUids: ['ref:' + r.id] };
@@ -1246,7 +1939,7 @@
         const type = (d.ext === 'pdf' || /\.pdf$/i.test(rawDocNm)) ? 'pdf' : 'doc';
         let fp = d.path || d.ref || '';
         if (typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && typeof path !== 'undefined' && path && typeof DATA_ROOT !== 'undefined' && DATA_ROOT && d.rel) {
-          try { const abs = path.resolve(DATA_ROOT, d.rel); if (pathExistsCached(abs)) fp = abs; } catch (e) { /* noop */ }
+          try { const abs = path.resolve(DATA_ROOT, d.rel); if (pathExistsCached(abs, { defaultVal: false })) fp = abs; } catch (e) { /* noop */ }
         }
         if (IS_ELECTRON && (!fp || (!isCloudOrVirtualPath(fp) && !pathExistsCached(fp)))) {
           const hit = findScenarioLocalPath(localMap, type, rawDocNm, d.origName, d.name, baseName(fp));
@@ -1311,7 +2004,7 @@
       };
       out.sort((a, b) => getRank(a) - getRank(b));
     }
-    unifiedCache.set(key, { sig, items: out });
+    unifiedCache.set(key, { sig, items: out, pending: isPendingLocal, at: Date.now() });
     return out;
   }
 
@@ -1330,7 +2023,7 @@
     const hasFs = typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && typeof fs !== 'undefined' && fs;
     const isMissingOnThisPc = (exPath, newFp) => {
       if (!exPath) return true;
-      if (hasFs && !fs.existsSync(exPath)) return true;
+      if (hasFs && !pathExistsCached(exPath, { defaultVal: false })) return true;
       if ((typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON) && /^(?:idb-asset|cloud-asset|https?):/i.test(String(newFp || '')) && !/^(?:https?:|idb-asset|cloud-asset|blob):/i.test(String(exPath))) return true;
       return false;
     };
@@ -1701,7 +2394,10 @@
     const list = [], docs = [];
     (paths || []).forEach(p => {
       const t = inferType(p); if (!t) return;
-      let mtime = 0; try { mtime = fs.statSync(p).mtimeMs || 0; } catch (_) { }
+      let mtime = 0;
+      if (!getIpc() && typeof fs !== 'undefined' && fs) {
+        try { mtime = fs.statSync(p).mtimeMs || 0; } catch (_) { }
+      }
       const nm = path.basename(p);
       if (isDocEntry(nm, t, p)) {
         docs.push({ name: nm, origName: nm, path: p, mtime });
@@ -1710,7 +2406,15 @@
       const rawParent = path.basename(path.dirname(p));
       const parent = (scTitleNorm && M && M.normalizeForMatch && M.normalizeForMatch(rawParent) === scTitleNorm) ? '' : rawParent;
       const cat = exp || (t === 'audio' ? ((parent && !M.isUnclassifiedCat(parent)) ? parent : 'BGM') : M.inferSmartCategory(nm, parent));
-      const id3t = (t === 'audio' && IS_ELECTRON) ? tagsOf(p).tagStrings : [];
+      let id3t = [];
+      if (t === 'audio' && IS_ELECTRON) {
+        if (getIpc()) {
+          id3t = peekTags(p).tagStrings;
+          if (!hasTags(p)) queueAudioTagRead(p);
+        } else {
+          id3t = tagsOf(p).tagStrings;
+        }
+      }
       list.push({ type: t, name: stripAssetExt(nm), origName: nm, path: p, category: cat, mtime, tags: id3t });
     });
     if (!list.length && !docs.length) { say('対応しているファイル形式（画像・音声・PDF・テキスト・ZIP）がありません'); return 0; }
@@ -1770,136 +2474,139 @@
     return { groups, keys };
   }
 
-  function renderFolderGroupsHtml(list, cardRenderer, openSet, isFiltering) {
-    if (!list.length) return '';
-    const { groups, keys } = groupByFolder(list);
-    const autoOpenAll = isFiltering || list.length <= 40 || keys.length <= 1;
-    return keys.map(fk => {
-      const gList = groups.get(fk) || [];
-      const open = autoOpenAll || openSet.has(fk);
-      const label = fk === NONE ? '（未分類）' : folderLabel(fk);
-      const thumbs = !open ? gList.slice(0, 4).map(r => {
-        const src = r.dataUrl || (r.path && !r.missing ? fileUrl(r.path) : '');
-        return r.type === 'image' && src
-          ? assetImgTag(src, 'ccf-pick-gimg', 'loading="lazy" decoding="async" alt=""')
-          : `<span class="ccf-pick-gico">${icon(r)}</span>`;
-      }).join('') : '';
-      const initCnt = Math.min(PAGE_SIZE, gList.length);
-      const rem = gList.length - initCnt;
-      const moreHtml = rem > 0
-        ? `<div class="ccf-more-wrap" data-ccf-gmorewrap="${esc(fk)}"><button type="button" class="ccf-btn" data-ccf-gmore="${esc(fk)}">さらに${PAGE_SIZE}件を表示（残り${rem}件）</button></div>`
-        : '';
-      return `<div class="ccf-pick-group${open ? ' open' : ''}">
-        <button type="button" class="ccf-pick-ghead" data-gtoggle="${esc(fk)}" aria-expanded="${open}">
-          <span class="ccf-pick-gtitle">${open ? '▾' : '▸'} 📁 ${esc(label)}</span>
-          <small class="ccf-pick-gcnt">(${gList.length})</small>
-          ${thumbs ? `<span class="ccf-pick-gthumbs">${thumbs}</span>` : ''}
-        </button>
-        ${open ? `<div class="ccf-pick-ggrid">${gList.slice(0, initCnt).map(cardRenderer).join('')}${moreHtml}</div>` : ''}
-      </div>`;
-    }).join('');
+  function unmountGridView(gridEl) {
+    if (!gridEl) return;
+    if (gridEl._vgrid) {
+      try { gridEl._vgrid.destroy(); } catch (_) { }
+      gridEl._vgrid = null;
+    }
+    if (Array.isArray(gridEl._folderVgrids)) {
+      while (gridEl._folderVgrids.length) {
+        const vg = gridEl._folderVgrids.pop();
+        try { vg.destroy(); } catch (_) { }
+      }
+    }
+  }
+
+  function refreshGridView(gridEl) {
+    if (!gridEl) return;
+    if (gridEl._vgrid && !gridEl._vgrid._destroyed) gridEl._vgrid.refresh(true);
+    if (Array.isArray(gridEl._folderVgrids)) {
+      for (let i = 0; i < gridEl._folderVgrids.length; i++) {
+        if (gridEl._folderVgrids[i] && !gridEl._folderVgrids[i]._destroyed) gridEl._folderVgrids[i].refresh(true);
+      }
+    }
   }
 
   function mountGridView(gridEl, list, renderer, opts) {
     if (!gridEl) return;
-    if (gridEl._pagerObs) { try { gridEl._pagerObs.disconnect(); } catch (_) { } gridEl._pagerObs = null; }
     const o = opts || {};
     const isGrouped = !!o.isGrouped;
-    gridEl.classList.toggle('is-grouped', isGrouped);
+    const minColWidth = Math.max(80, Number(o.minColWidth) || 150);
+    const groupMinColWidth = Math.max(80, Number(o.groupMinColWidth) || 145);
+    const rowHeight = Math.max(60, Number(o.rowHeight) || 232);
+    const gap = Math.max(0, Number(o.gap ?? 10));
+    const groupGap = Math.max(0, Number(o.groupGap ?? 8));
+    const overscanRows = Math.max(0, Number(o.overscanRows ?? 2));
+    const resetScroll = !!o.resetScroll;
+
     if (!list.length) {
-      gridEl._pagerState = null;
+      unmountGridView(gridEl);
+      gridEl.classList.remove('is-virtual');
+      gridEl.classList.toggle('is-grouped', isGrouped);
       gridEl.innerHTML = o.emptyHtml || '<div class="ccf-empty">該当する素材がありません。</div>';
       return;
     }
 
-    if (!gridEl.dataset.pagerWired) {
-      gridEl.dataset.pagerWired = '1';
-      gridEl.addEventListener('click', e => {
-        const st = gridEl._pagerState;
-        if (!st) return;
-        const flatBtn = e.target.closest('[data-ccf-more]');
-        if (flatBtn && st.flat) {
-          e.stopPropagation();
-          st.appendFlat();
-          return;
-        }
-        const grpBtn = e.target.closest('[data-ccf-gmore]');
-        if (grpBtn && st.groups) {
-          e.stopPropagation();
-          st.appendGroup(grpBtn.dataset.ccfGmore || NONE);
-        }
-      });
-    }
-
     if (isGrouped) {
-      const { groups } = groupByFolder(list);
-      const offsets = new Map();
-      groups.forEach((gList, fk) => offsets.set(fk, Math.min(PAGE_SIZE, gList.length)));
-      gridEl.innerHTML = renderFolderGroupsHtml(list, renderer, o.openSet, !!o.isFiltering);
-      const appendGroup = fk => {
-        const gList = groups.get(fk);
-        const cur = offsets.get(fk) || 0;
-        if (!gList || cur >= gList.length) return;
-        const wrap = Array.from(gridEl.querySelectorAll('[data-ccf-gmorewrap]')).find(w => w.dataset.ccfGmorewrap === fk);
-        if (!wrap) return;
-        const chunk = gList.slice(cur, cur + PAGE_SIZE);
-        wrap.insertAdjacentHTML('beforebegin', chunk.map(renderer).join(''));
-        const nextOff = cur + chunk.length;
-        offsets.set(fk, nextOff);
-        const rem = gList.length - nextOff;
-        if (rem <= 0) {
-          if (gridEl._pagerObs) try { gridEl._pagerObs.unobserve(wrap); } catch (_) { }
-          wrap.remove();
-        } else {
-          const btn = wrap.querySelector('[data-ccf-gmore]');
-          if (btn) btn.textContent = `さらに${PAGE_SIZE}件を表示（残り${rem}件）`;
-        }
-      };
-      gridEl._pagerState = { groups, appendGroup };
-      const wraps = gridEl.querySelectorAll('[data-ccf-gmorewrap]');
-      if (wraps.length && typeof IntersectionObserver === 'function') {
-        const obs = new IntersectionObserver(entries => {
-          entries.forEach(en => {
-            if (en.isIntersecting) appendGroup(en.target.dataset.ccfGmorewrap || NONE);
+      unmountGridView(gridEl);
+      gridEl.classList.remove('is-virtual');
+      gridEl.classList.add('is-grouped');
+      const { groups, keys } = groupByFolder(list);
+      const autoOpenAll = !!o.isFiltering || list.length <= 40 || keys.length <= 1;
+      const openGroups = [];
+      gridEl.innerHTML = keys.map(fk => {
+        const gList = groups.get(fk) || [];
+        const open = autoOpenAll || (o.openSet && o.openSet.has(fk));
+        const label = fk === NONE ? '（未分類）' : folderLabel(fk);
+        const thumbs = !open ? gList.slice(0, 4).map(r => {
+          const imgInfo = localAssetImgData(r);
+          return r.type === 'image' && imgInfo.src
+            ? assetImgTag(imgInfo.src, 'ccf-pick-gimg', `loading="lazy" decoding="async" alt=""${imgInfo.extra ? ' ' + imgInfo.extra : ''}`)
+            : `<span class="ccf-pick-gico">${icon(r)}</span>`;
+        }).join('') : '';
+        if (open) openGroups.push({ fk, gList });
+        return `<div class="ccf-pick-group${open ? ' open' : ''}">
+          <button type="button" class="ccf-pick-ghead" data-gtoggle="${esc(fk)}" aria-expanded="${open}">
+            <span class="ccf-pick-gtitle">${open ? '▾' : '▸'} 📁 ${esc(label)}</span>
+            <small class="ccf-pick-gcnt">(${gList.length})</small>
+            ${thumbs ? `<span class="ccf-pick-gthumbs">${thumbs}</span>` : ''}
+          </button>
+          ${open ? `<div class="ccf-pick-ggrid is-virtual"><div class="ccf-am-vgrid" data-am-fk="${esc(fk)}"></div></div>` : ''}
+        </div>`;
+      }).join('');
+      if (resetScroll) gridEl.scrollTop = 0;
+      const vgs = [];
+      const hosts = gridEl.querySelectorAll('.ccf-am-vgrid[data-am-fk]');
+      for (let i = 0; i < openGroups.length; i++) {
+        const hostEl = hosts[i];
+        if (!hostEl) continue;
+        if (typeof window.TakuVirtualGrid === 'function') {
+          const vg = new window.TakuVirtualGrid({
+            scrollContainer: gridEl,
+            host: hostEl,
+            items: [],
+            mode: 'grid',
+            minColWidth: groupMinColWidth,
+            rowHeight,
+            gap: groupGap,
+            overscanRows,
+            fixedRowHeight: true,
+            renderItem: renderer,
+            onAfterRender: () => { void fillCloudAssetsIn(hostEl); }
           });
-        }, { root: gridEl, rootMargin: '160px' });
-        wraps.forEach(w => obs.observe(w));
-        gridEl._pagerObs = obs;
+          vg.setItems(openGroups[i].gList, { resetScroll: false });
+          vgs.push(vg);
+        } else {
+          hostEl.innerHTML = openGroups[i].gList.map(renderer).join('');
+          void fillCloudAssetsIn(hostEl);
+        }
       }
+      gridEl._folderVgrids = vgs;
       return;
     }
 
-    const initCnt = Math.min(PAGE_SIZE, list.length);
-    const rem = list.length - initCnt;
-    const moreHtml = rem > 0
-      ? `<div class="ccf-more-wrap" data-ccf-morewrap="1"><button type="button" class="ccf-btn" data-ccf-more="1">さらに${PAGE_SIZE}件を表示（残り${rem}件）</button></div>`
-      : '';
-    gridEl.innerHTML = list.slice(0, initCnt).map(renderer).join('') + moreHtml;
-    let offset = initCnt;
-    const appendFlat = () => {
-      if (offset >= list.length) return;
-      const wrap = gridEl.querySelector('[data-ccf-morewrap]');
-      if (!wrap) return;
-      const chunk = list.slice(offset, offset + PAGE_SIZE);
-      wrap.insertAdjacentHTML('beforebegin', chunk.map(renderer).join(''));
-      offset += chunk.length;
-      const left = list.length - offset;
-      if (left <= 0) {
-        if (gridEl._pagerObs) { try { gridEl._pagerObs.disconnect(); } catch (_) { } gridEl._pagerObs = null; }
-        wrap.remove();
-      } else {
-        const btn = wrap.querySelector('[data-ccf-more]');
-        if (btn) btn.textContent = `さらに${PAGE_SIZE}件を表示（残り${left}件）`;
-      }
-    };
-    gridEl._pagerState = rem > 0 ? { flat: true, appendFlat } : null;
-    const moreWrap = gridEl.querySelector('[data-ccf-morewrap]');
-    if (moreWrap && typeof IntersectionObserver === 'function') {
-      const obs = new IntersectionObserver(entries => {
-        if (entries.some(en => en.isIntersecting)) appendFlat();
-      }, { root: gridEl, rootMargin: '160px' });
-      obs.observe(moreWrap);
-      gridEl._pagerObs = obs;
+    gridEl.classList.remove('is-grouped');
+    gridEl.classList.add('is-virtual');
+    if (gridEl._vgrid && !gridEl._vgrid._destroyed && gridEl._vgrid.host && gridEl._vgrid.host.isConnected && gridEl.contains(gridEl._vgrid.host)) {
+      gridEl._vgrid.renderItem = renderer;
+      gridEl._vgrid.setItems(list, { resetScroll });
+      return;
+    }
+
+    unmountGridView(gridEl);
+    gridEl.innerHTML = '<div class="ccf-am-vgrid"></div>';
+    const hostEl = gridEl.firstElementChild;
+    if (typeof window.TakuVirtualGrid === 'function') {
+      const vg = new window.TakuVirtualGrid({
+        scrollContainer: gridEl,
+        host: hostEl,
+        items: [],
+        mode: 'grid',
+        minColWidth,
+        rowHeight,
+        gap,
+        overscanRows,
+        fixedRowHeight: true,
+        emptyHtml: o.emptyHtml || '<div class="ccf-empty">該当する素材がありません。</div>',
+        renderItem: renderer,
+        onAfterRender: () => { void fillCloudAssetsIn(hostEl); }
+      });
+      gridEl._vgrid = vg;
+      vg.setItems(list, { resetScroll });
+    } else {
+      hostEl.innerHTML = list.map(renderer).join('');
+      void fillCloudAssetsIn(hostEl);
     }
   }
 
@@ -2003,8 +2710,11 @@
   }
   function cardHtml(r) {
     const missing = !!r.missing;
-    const src = r.dataUrl || (r.path && !missing ? fileUrl(r.path) : '');
-    const pv = r.type === 'image' && src ? assetImgTag(src, '', 'loading="lazy" decoding="async" alt="" draggable="false"') : `<div class="ccf-am-ico">${icon(r)}</div>`;
+    const imgInfo = localAssetImgData(r);
+    const src = imgInfo.src || (r.dataUrl || (r.path && !missing ? fileUrl(r.path) : ''));
+    const fbAttr = fallbackAttrsFor(r);
+    const extraAttr = `loading="lazy" decoding="async" alt="${esc(r.name || '')}" draggable="false"${imgInfo.extra ? ' ' + imgInfo.extra : ''}${fbAttr ? ' ' + fbAttr : ''}`;
+    const pv = r.type === 'image' && (src || imgInfo.extra) ? assetImgTag(src, '', extraAttr) : `<div class="ccf-am-ico">${icon(r)}</div>`;
     const isSel = AM.sel.has(r.uid);
     const playKey = r.path || src;
     const isPlaying = !!(r.type === 'audio' && playKey && CCF.library && CCF.library.isPlaying && CCF.library.isPlaying(playKey));
@@ -2026,12 +2736,14 @@
     const r = modeItems().find(x => x.uid === AM.prev);
     if (!r) return '<span class="ccf-muted">素材をクリックするとプレビュー／カード端ドラッグで並べ替え・フォルダへ移動</span>';
     if (r.missing) return '<span class="ccf-muted">⚠️ ファイルが見つかりません：' + esc(r.path) + '</span>';
-    const src = r.dataUrl || (r.path ? fileUrl(r.path) : '');
-    if (r.type === 'image' && src) return `${assetImgTag(src, '', 'alt=""')}<span class="ccf-muted">${esc(r.name)}</span>${usageBadge(r)}`;
+    const imgInfo = r.type === 'image' ? localAssetImgData(r) : { src: '', extra: '' };
+    const src = (r.type === 'image' ? imgInfo.src : '') || r.dataUrl || (r.path ? fileUrl(r.path) : '');
+    const fbAttr = fallbackAttrsFor(r);
+    if (r.type === 'image' && (src || imgInfo.extra)) return `${assetImgTag(src, '', `alt="${esc(r.name || '')}"${fbAttr ? ' ' + fbAttr : ''}`)}<span class="ccf-muted">${esc(r.name)}</span>${usageBadge(r)}`;
     if (r.type === 'audio' && src) return `<audio controls src="${esc(src)}"></audio><span>${esc(r.name)} ${tagBadges(r.path, r.customTags)}${usageBadge(r)}</span>`;
     return `<span>${icon(r)} ${esc(r.name)}</span><span class="ccf-muted">${esc(r.path || 'シナリオ内蔵データ（クラウドメタ情報）')}</span>${usageBadge(r)}`;
   }
-  function drawGrid() {
+  function drawGrid(opts) {
     if (!AM.el) return;
     const list = visible(), g = AM.el.querySelector('.ccf-am-grid'); if (!g) return;
     const isGrouped = AM.folder === ALL && AM.viewMode === 'folder';
@@ -2039,6 +2751,13 @@
       isGrouped,
       openSet: AM.openGroups,
       isFiltering: !!(AM.q.trim() || AM.tag || (AM.mode === 'common' && AM.usedScn)),
+      minColWidth: 150,
+      groupMinColWidth: 145,
+      rowHeight: 232,
+      gap: 10,
+      groupGap: 8,
+      overscanRows: 2,
+      resetScroll: !!(opts && opts.resetScroll),
       emptyHtml: '<div class="ccf-empty">表示できる素材がありません。ファイルをここへドラッグ＆ドロップするか、条件を変更してください。</div>'
     });
     syncAmBar(list);
@@ -2100,6 +2819,7 @@
     if (AM.folder !== ALL && AM.folder !== NONE && !buildFolderTree(fl).nodes.has(AM.folder)) AM.folder = ALL;
     const live = new Set(modeItems().map(r => r.uid)); [...AM.sel].forEach(i => { if (!live.has(i)) AM.sel.delete(i); });
     const keep = AM.el.querySelector('.ccf-am-grid'), top = keep ? keep.scrollTop : 0, qv = AM.el.querySelector('.ccf-am-q'), hadFocus = qv && document.activeElement === qv;
+    unmountGridView(keep);
     const tags = allTagsInMode();
     const isScn = AM.mode === 'scenario';
     const usedScns = !isScn ? scenariosUsingCommonAssets() : [];
@@ -2165,7 +2885,7 @@
           <div class="ccf-am-prev"></div>
         </div>
       </div>`;
-    drawGrid(); const g = AM.el.querySelector('.ccf-am-grid'); if (g) g.scrollTop = top;
+    drawGrid(); const g = AM.el.querySelector('.ccf-am-grid'); if (g && top > 0) { g.scrollTop = top; refreshGridView(g); }
     if (hadFocus) { const q = AM.el.querySelector('.ccf-am-q'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
   }
 
@@ -2916,8 +3636,8 @@
     el.addEventListener('click', onClick); el.addEventListener('change', onChange);
     let amComposing = false;
     el.addEventListener('compositionstart', e => { if (e.target.classList && e.target.classList.contains('ccf-am-q')) amComposing = true; });
-    el.addEventListener('compositionend', e => { if (e.target.classList && e.target.classList.contains('ccf-am-q')) { amComposing = false; AM.q = e.target.value; drawGrid(); } });
-    el.addEventListener('input', e => { if (e.target.classList && e.target.classList.contains('ccf-am-q') && !amComposing && !e.isComposing) { AM.q = e.target.value; drawGrid(); } });
+    el.addEventListener('compositionend', e => { if (e.target.classList && e.target.classList.contains('ccf-am-q')) { amComposing = false; AM.q = e.target.value; drawGrid({ resetScroll: true }); } });
+    el.addEventListener('input', e => { if (e.target.classList && e.target.classList.contains('ccf-am-q') && !amComposing && !e.isComposing) { AM.q = e.target.value; drawGrid({ resetScroll: true }); } });
     el.addEventListener('dblclick', e => {
       // ダブルクリックで「素材の詳細・編集」を開く（チェックボックス・◀▶・ボタン上は除外）
       const c = e.target.closest('[data-amid]'); if (!c) return;
@@ -3034,7 +3754,7 @@
     document.addEventListener('keydown', onKey, true); el.querySelector('.ccf-am-modal').focus();
   }
   function onKey(e) { if (e.key === 'Escape' && AM.el && !document.querySelector('.app-dialog-overlay, .gal-detail-ov')) { e.preventDefault(); e.stopImmediatePropagation(); closeModal(); } }
-  function closeModal() { if (!AM.el) return; AM.keptFolders.clear(); document.removeEventListener('keydown', onKey, true); AM.el.remove(); AM.el = null; }
+  function closeModal() { if (!AM.el) return; unmountGridView(AM.el.querySelector('.ccf-am-grid')); AM.keptFolders.clear(); document.removeEventListener('keydown', onKey, true); AM.el.remove(); AM.el = null; }
   function refreshModal() { if (AM.el) draw(); }
 
   // ================= NPC 立ち絵ピッカー（統合登録素材から画像を選ぶ） =================
@@ -3044,13 +3764,16 @@
       let folder = ALL, q = '', viewMode = loadPickerView();
       const openGroups = new Set();
       const ov = document.createElement('div'); ov.className = 'ccf-am-ov ccf-am-pick'; ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true');
-      const done = v => { document.removeEventListener('keydown', onK, true); ov.remove(); resolve(v); };
+      const done = v => { unmountGridView(ov.querySelector('.ccf-am-grid')); document.removeEventListener('keydown', onK, true); ov.remove(); resolve(v); };
       const onK = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(null); } };
       const cardImg = r => {
-        const src = r.dataUrl || fileUrl(r.path);
-        return `<div class="ccf-am-card" data-pick="${esc(r.uid)}" title="${esc(r.name)}">${assetImgTag(src, '', 'alt="" loading="lazy" decoding="async"')}<div class="ccf-am-nm">${esc(r.name)}</div><div class="ccf-am-fd">📁 ${esc(folderLabel(r.category))}</div></div>`;
+        const imgInfo = localAssetImgData(r);
+        const src = imgInfo.src || r.dataUrl || fileUrl(r.path);
+        const fbAttr = fallbackAttrsFor(r);
+        const extraAttr = `alt="${esc(r.name || '')}" loading="lazy" decoding="async"${imgInfo.extra ? ' ' + imgInfo.extra : ''}${fbAttr ? ' ' + fbAttr : ''}`;
+        return `<div class="ccf-am-card" data-pick="${esc(r.uid)}" title="${esc(r.name)}">${assetImgTag(src, '', extraAttr)}<div class="ccf-am-nm">${esc(r.name)}</div><div class="ccf-am-fd">📁 ${esc(folderLabel(r.category))}</div></div>`;
       };
-      const drawGrid2 = () => {
+      const drawGrid2 = opts => {
         const g = ov.querySelector('.ccf-am-grid'); if (!g) return;
         const imgs = getUnifiedItems(key).filter(r => r.type === 'image' && !r.missing);
         const parsed = M.parseSearchQuery(q);
@@ -3060,11 +3783,19 @@
           isGrouped,
           openSet: openGroups,
           isFiltering: !!q.trim(),
+          minColWidth: 150,
+          groupMinColWidth: 145,
+          rowHeight: 204,
+          gap: 10,
+          groupGap: 8,
+          overscanRows: 2,
+          resetScroll: !!(opts && opts.resetScroll),
           emptyHtml: '<div class="ccf-empty">画像がありません。「📌 登録素材」へ画像を登録してください。</div>'
         });
         void fillCloudAssetsIn(ov);
       };
       const draw2 = () => {
+        unmountGridView(ov.querySelector('.ccf-am-grid'));
         const imgs = getUnifiedItems(key).filter(r => r.type === 'image' && !r.missing);
         const qv = ov.querySelector('[data-pq]'), hadFocus = qv && document.activeElement === qv;
         ov.innerHTML = `<div class="ccf-am-modal ccf-am-small ccf-am-pickmodal">
@@ -3109,8 +3840,8 @@
       });
       let pqComposing = false;
       ov.addEventListener('compositionstart', e => { if (e.target.dataset && e.target.dataset.pq) pqComposing = true; });
-      ov.addEventListener('compositionend', e => { if (e.target.dataset && e.target.dataset.pq) { pqComposing = false; q = e.target.value; drawGrid2(); } });
-      ov.addEventListener('input', e => { if (e.target.dataset && e.target.dataset.pq && !pqComposing && !e.isComposing) { q = e.target.value; drawGrid2(); } });
+      ov.addEventListener('compositionend', e => { if (e.target.dataset && e.target.dataset.pq) { pqComposing = false; q = e.target.value; drawGrid2({ resetScroll: true }); } });
+      ov.addEventListener('input', e => { if (e.target.dataset && e.target.dataset.pq && !pqComposing && !e.isComposing) { q = e.target.value; drawGrid2({ resetScroll: true }); } });
       document.body.appendChild(ov); document.addEventListener('keydown', onK, true); draw2();
     });
   }
@@ -3154,7 +3885,7 @@
       ov.setAttribute('role', 'dialog');
       ov.setAttribute('aria-modal', 'true');
       const stopAudio = () => { if (pvAudio) { try { pvAudio.pause(); } catch (_) { } pvAudio = null; pvKey = ''; } };
-      const done = v => { stopAudio(); document.removeEventListener('keydown', onK, true); ov.remove(); resolve(v); };
+      const done = v => { unmountGridView(ov.querySelector('.ccf-am-grid')); stopAudio(); document.removeEventListener('keydown', onK, true); ov.remove(); resolve(v); };
       const onK = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(null); } };
       const getItems = () => {
         const list = mode === 'scenario'
@@ -3218,14 +3949,16 @@
         }
       };
       const cardPick = r => {
-        const src = r.dataUrl || (r.path ? fileUrl(r.path) : '');
-        const pv = r.type === 'image' && src ? assetImgTag(src, '', 'alt="" loading="lazy" decoding="async"') : `<div class="ccf-am-ico">${icon(r)}</div>`;
+        const imgInfo = localAssetImgData(r);
+        const src = imgInfo.src || r.dataUrl || (r.path ? fileUrl(r.path) : '');
+        const extraAttr = `alt="" loading="lazy" decoding="async"${imgInfo.extra ? ' ' + imgInfo.extra : ''}`;
+        const pv = r.type === 'image' && src ? assetImgTag(src, '', extraAttr) : `<div class="ccf-am-ico">${icon(r)}</div>`;
         const play = r.type === 'audio' && src ? `<button type="button" class="ccf-mini" data-pplay="${esc(r.path || src)}" title="試聴">${pvKey === (r.path || src) ? '■ 停止' : '▶ 試聴'}</button>` : '';
         const ordIdx = isMulti ? selectedOrder.indexOf(r.uid) : -1;
         const ordBadge = ordIdx >= 0 ? `<span class="ccf-pick-ord">${ordIdx + 1}</span>` : '';
         return `<div class="ccf-am-card${ordIdx >= 0 ? ' sel' : ''}" data-pick="${esc(r.uid)}" title="${esc(r.path || r.name)}">${ordBadge}${pv}<div class="ccf-am-nm">${esc(r.name)}</div><div class="ccf-am-fdrow"><span class="ccf-am-fd">📁 ${esc(folderLabel(r.category))}</span>${play}</div></div>`;
       };
-      const drawGrid2 = () => {
+      const drawGrid2 = opts => {
         const g = ov.querySelector('.ccf-am-grid');
         if (!g) return;
         const list = getVisibleList();
@@ -3234,12 +3967,20 @@
           isGrouped,
           openSet: openGroups,
           isFiltering: !!q.trim(),
+          minColWidth: 150,
+          groupMinColWidth: 145,
+          rowHeight: 208,
+          gap: 10,
+          groupGap: 8,
+          overscanRows: 2,
+          resetScroll: !!(opts && opts.resetScroll),
           emptyHtml: '<div class="ccf-empty">該当する素材がありません。</div>'
         });
         syncMultiDom();
         void fillCloudAssetsIn(ov);
       };
       const draw2 = () => {
+        unmountGridView(ov.querySelector('.ccf-am-grid'));
         const all = getItems();
         const hasScn = !!(o.key && o.key !== '_default');
         const qv = ov.querySelector('[data-pq]'), hadFocus = qv && document.activeElement === qv;
@@ -3405,14 +4146,14 @@
         if (e.target.dataset && e.target.dataset.pq) {
           pqComposing = false;
           q = e.target.value;
-          drawGrid2();
+          drawGrid2({ resetScroll: true });
         }
       });
       ov.addEventListener('input', e => {
         if (e.target.dataset && e.target.dataset.pq) {
           if (pqComposing || e.isComposing) return;
           q = e.target.value;
-          drawGrid2();
+          drawGrid2({ resetScroll: true });
         }
       });
       document.body.appendChild(ov); document.addEventListener('keydown', onK, true); draw2();
@@ -3422,5 +4163,321 @@
     return pickAsset(Object.assign({}, opts || {}, { multi: true }));
   }
 
-  CCF.assets = { openModal, closeModal, refreshModal, pickImage, pickAsset, pickAssets, pickAddFiles, addBrowserFiles, appendTagsToAsset, bulkUpdateTags, removeScenarioItems, removeItems: removeScenarioItems, copyCommonItemsToScenario, sendToLibrary: sendToLibraryFlow, mergeDuplicates: mergeDuplicatesFlow, remapFolders: remapFoldersFor, tagsOf, peekTags, hasTags, tagBadges, usageBadge, usage, usageList, usageByCommonItem, scenariosUsingCommonAssets, commonAssetsUsedByScenario, invalidateUsage, addPaths, foldersOf: (p, k) => foldersOf(p, k), getUnifiedItems, invalidateUnified, cleanupScenarioAssets, cleanupAllScenarioAssets, syncAssetCatalog: (k, o) => (typeof window.syncScenarioAssetCatalog === 'function' ? window.syncScenarioAssetCatalog(scenarioOf(keyOr(k)), o) : []), countFor, moveIds, moveItems: moveIds, reorderUid, renameItem, editTags, norm, normFolder, folderLabel, assetImgTag, fillCloudAssetsIn, resolveScenarioLocalDocPath };
+  // ---- 既存シナリオのリンク切れ画像・素材パスの一括診断＆ローカル自動修復 ----
+  async function diagnoseBrokenAssetsAsync(scenarios, opts) {
+    if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON) return [];
+    const o = opts || {};
+    const excludeIds = (o.excludeIds instanceof Set) ? o.excludeIds : new Set();
+    const list = Array.isArray(scenarios)
+      ? scenarios
+      : ((typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios : []);
+    if (!list.length) return [];
+
+    const collectProjRefsOf = sc => {
+      const sid = String(sc.id);
+      const out = [];
+      const seenRefObjs = new Set();
+      const pushFromProj = (proj, roomIdx) => {
+        if (!proj || !Array.isArray(proj.refs)) return;
+        for (const r of proj.refs) {
+          if (!r || seenRefObjs.has(r)) continue;
+          seenRefObjs.add(r);
+          out.push({ entry: r, roomIdx });
+        }
+      };
+      if (String(CCF.S.key) === sid && CCF.S.proj) pushFromProj(CCF.S.proj, -1);
+      if (Array.isArray(sc.ccfRooms)) {
+        sc.ccfRooms.forEach((rm, ri) => { if (rm && rm.project) pushFromProj(rm.project, ri); });
+      }
+      if (!out.length && typeof CCF.readProject === 'function') {
+        try { pushFromProj(CCF.readProject(sid), 0); } catch (_) {}
+      }
+      return out;
+    };
+
+    // 1. まず全シナリオのローカルパスを一括存在確認（IPCバッチ）
+    const pathsToCheck = [];
+    const scMeta = [];
+    for (const sc of list) {
+      if (!sc || sc.id == null) continue;
+      const sid = String(sc.id);
+      if (excludeIds.has(sid)) continue;
+      const entries = [];
+      if (sc.sourcePath && !isCloudOrVirtualPath(sc.sourcePath)) pathsToCheck.push(sc.sourcePath);
+      if (Array.isArray(sc.images)) {
+        for (const im of sc.images) {
+          if (!im) continue;
+          if (im.path && !isCloudOrVirtualPath(im.path)) pathsToCheck.push(im.path);
+          entries.push({ kind: 'img', entry: im, roomIdx: -1 });
+        }
+      }
+      if (Array.isArray(sc.assetCatalog)) {
+        for (const catIt of sc.assetCatalog) {
+          if (!catIt) continue;
+          if (catIt.path && !isCloudOrVirtualPath(catIt.path)) pathsToCheck.push(catIt.path);
+          entries.push({ kind: 'catalog', entry: catIt, roomIdx: -1 });
+        }
+      }
+      for (const rr of collectProjRefsOf(sc)) {
+        if (rr.entry.path && !isCloudOrVirtualPath(rr.entry.path)) pathsToCheck.push(rr.entry.path);
+        entries.push({ kind: 'ref', entry: rr.entry, roomIdx: rr.roomIdx });
+      }
+      if (entries.length) scMeta.push({ sc, entries });
+    }
+    if (!scMeta.length) return [];
+
+    await primePathExistsBatch(pathsToCheck);
+
+    const canDownload = !!(
+      (typeof window !== 'undefined' && window.cloudImagesReady) ||
+      (window.CloudSync && typeof CloudSync.canDownloadFromCloud === 'function' && CloudSync.canDownloadFromCloud())
+    );
+    const hashLocalCache = new Map();
+    const hashCloudCache = new Map();
+    const cloudAssetLocalCache = new Map();
+    const cloudAssetNetCache = new Map();
+
+    const hasHashLocal = async h => {
+      if (!h) return false;
+      if (hashLocalCache.has(h)) return hashLocalCache.get(h);
+      let ok = false;
+      try {
+        if (typeof window.hasLocalImageHashAsync === 'function') ok = !!(await window.hasLocalImageHashAsync(h));
+        else if (typeof window.hasLocalImageHash === 'function') ok = !!window.hasLocalImageHash(h);
+      } catch (_) { ok = false; }
+      hashLocalCache.set(h, ok);
+      return ok;
+    };
+
+    const hasHashInCloud = async h => {
+      if (!h) return false;
+      if (hashCloudCache.has(h)) return hashCloudCache.get(h);
+      if (!canDownload || !window.CloudSync) { hashCloudCache.set(h, false); return false; }
+      let ok = false;
+      try {
+        if (typeof CloudSync.fetchThumbBlob === 'function') {
+          const tb = await CloudSync.fetchThumbBlob(h);
+          if (tb) ok = true;
+        }
+        if (!ok && typeof CloudSync.fetchFullImageBlob === 'function') {
+          const fb = await CloudSync.fetchFullImageBlob(h);
+          if (fb) ok = true;
+        }
+        if (!ok && typeof CloudSync.fetchMissingImageBlob === 'function') {
+          const mb = await CloudSync.fetchMissingImageBlob(h);
+          if (mb) ok = true;
+        }
+      } catch (_) { ok = false; }
+      hashCloudCache.set(h, ok);
+      return ok;
+    };
+
+    const hasCloudAssetLocal = async ref => {
+      if (!ref) return false;
+      if (cloudAssetLocalCache.has(ref)) return cloudAssetLocalCache.get(ref);
+      let ok = false;
+      try {
+        if (window.CloudSync && typeof CloudSync.readCloudAssetBytes === 'function') {
+          const u8 = await CloudSync.readCloudAssetBytes(ref, { download: false });
+          ok = !!(u8 && u8.length);
+        }
+      } catch (_) { ok = false; }
+      cloudAssetLocalCache.set(ref, ok);
+      return ok;
+    };
+
+    const hasCloudAssetAny = async ref => {
+      if (!ref) return false;
+      if (await hasCloudAssetLocal(ref)) return true;
+      if (cloudAssetNetCache.has(ref)) return cloudAssetNetCache.get(ref);
+      if (!canDownload || !window.CloudSync || typeof CloudSync.readCloudAssetBytes !== 'function') {
+        cloudAssetNetCache.set(ref, false);
+        return false;
+      }
+      let ok = false;
+      try {
+        const u8 = await CloudSync.readCloudAssetBytes(ref, { download: true });
+        ok = !!(u8 && u8.length);
+      } catch (_) { ok = false; }
+      cloudAssetNetCache.set(ref, ok);
+      return ok;
+    };
+
+    const results = [];
+    for (const item of scMeta) {
+      const { sc, entries } = item;
+      const candidates = [];
+      for (const itemEnt of entries) {
+        const e = itemEnt.entry;
+        const p = String(e.path || '').trim();
+        const du = String(e.dataUrl || e.thumbRef || '').trim();
+        const isCloudRef = !!(p && /^cloud-asset:\/\//i.test(p)) || !!(!p && e.cloudSha);
+        const cloudRef = (p && /^cloud-asset:\/\//i.test(p))
+          ? p
+          : (e.cloudSha ? ('cloud-asset://' + e.cloudSha + '/' + encodeURIComponent(e.origName || e.name || 'asset')) : '');
+        const hasMissingLocalPath = !!(p && !isCloudOrVirtualPath(p) && !pathExistsCached(p, { defaultVal: false }));
+        if (hasMissingLocalPath) {
+          candidates.push(Object.assign({}, itemEnt, { p, du, cloudRef, reason: 'missing_path' }));
+          continue;
+        }
+        if (du.startsWith('@img:')) {
+          const h = du.slice(5);
+          if (!(await hasHashLocal(h))) {
+            candidates.push(Object.assign({}, itemEnt, { p, du, cloudRef, hash: h, reason: 'check_atimg' }));
+            continue;
+          }
+        }
+        if (isCloudRef && cloudRef && !(await hasCloudAssetLocal(cloudRef))) {
+          candidates.push(Object.assign({}, itemEnt, { p, du, cloudRef, reason: 'check_cloud' }));
+        }
+      }
+      if (!candidates.length) continue;
+
+      const localMap = await getScenarioLocalFileMapAsync(String(sc.id), sc);
+      const repairs = [];
+      let unresolvableCount = 0;
+
+      for (const c of candidates) {
+        const e = c.entry;
+        const expType = c.kind === 'img'
+          ? 'image'
+          : (e.type || inferType(e.origName || e.name || c.p) || 'image');
+        const hit = localMap ? findScenarioLocalPath(localMap, expType, e.origName, e.name, c.p ? baseName(c.p) : '') : '';
+        if (c.reason === 'check_atimg') {
+          if (await hasHashInCloud(c.hash)) continue;
+          c.reason = 'missing_atimg';
+        } else if (c.reason === 'check_cloud') {
+          if (await hasCloudAssetAny(c.cloudRef)) continue;
+          c.reason = 'missing_cloud';
+        }
+        if (hit) {
+          repairs.push({
+            kind: c.kind,
+            entry: e,
+            roomIdx: c.roomIdx,
+            oldPath: c.p,
+            oldDataUrl: c.du,
+            newPath: hit,
+            type: expType,
+            reason: c.reason
+          });
+        } else {
+          unresolvableCount++;
+        }
+      }
+      if (repairs.length > 0) {
+        results.push({ sc, repairs, unresolvableCount });
+      }
+    }
+    return results;
+  }
+
+  async function repairBrokenAssetsAsync(repairEntries, opts) {
+    const entries = Array.isArray(repairEntries) ? repairEntries : [];
+    const o = opts || {};
+    let repairedScenarios = 0;
+    let repairedItems = 0;
+
+    for (const item of entries) {
+      if (!item || !item.sc || !Array.isArray(item.repairs) || !item.repairs.length) continue;
+      const sc = item.sc;
+      const sid = String(sc.id);
+      const oldBrokenRefs = new Map();
+      let touchedRef = false;
+      let scFixed = 0;
+
+      for (const rep of item.repairs) {
+        const e = rep && rep.entry;
+        const hit = rep && rep.newPath;
+        if (!e || !hit) continue;
+
+        let needThumbRegen = false;
+        if (rep.type === 'image') {
+          if (rep.reason === 'missing_atimg' || rep.reason === 'missing_cloud') {
+            needThumbRegen = true;
+          } else if (rep.kind === 'img') {
+            const curDu = String(e.dataUrl || '');
+            if (!curDu) needThumbRegen = true;
+            else if (curDu.startsWith('@img:')) {
+              const ok = (typeof window.hasLocalImageHashAsync === 'function')
+                ? await window.hasLocalImageHashAsync(curDu.slice(5))
+                : (typeof window.hasLocalImageHash === 'function' ? window.hasLocalImageHash(curDu.slice(5)) : false);
+              if (!ok) needThumbRegen = true;
+            }
+          }
+        }
+
+        if (rep.kind === 'img' || rep.kind === 'ref') {
+          e.path = hit;
+          if (rep.kind === 'ref') touchedRef = true;
+          if (needThumbRegen) {
+            let nextRef = '';
+            if (typeof window.convertSourceToWebpRef === 'function') {
+              try {
+                const conv = await window.convertSourceToWebpRef(hit, { maxDim: 800, quality: 0.82 });
+                if (conv && conv.ref) nextRef = conv.ref;
+              } catch (_) {}
+            }
+            if (!nextRef && typeof window.dataUrlFromPath === 'function') {
+              try {
+                const du = await window.dataUrlFromPath(hit, e.origName || e.name);
+                if (du) nextRef = (typeof window.urlToRef === 'function') ? (window.urlToRef(du) || du) : du;
+              } catch (_) {}
+            }
+            if (nextRef) {
+              if (rep.oldDataUrl && rep.oldDataUrl.startsWith('@img:')) oldBrokenRefs.set(rep.oldDataUrl, nextRef);
+              e.dataUrl = nextRef;
+              if ('thumbRef' in e && e.thumbRef && String(e.thumbRef).startsWith('@img:')) e.thumbRef = nextRef;
+            }
+          }
+        } else if (rep.kind === 'catalog') {
+          if ('path' in e) e.path = hit;
+          if (needThumbRegen && typeof window.convertSourceToWebpRef === 'function') {
+            try {
+              const conv = await window.convertSourceToWebpRef(hit, { maxDim: 800, quality: 0.82 });
+              if (conv && conv.ref) e.thumbRef = conv.ref;
+            } catch (_) {}
+          }
+        }
+
+        existsCache.set(norm(hit), true);
+        scFixed++;
+        repairedItems++;
+      }
+
+      if (oldBrokenRefs.size) {
+        if (sc.imageUrl && oldBrokenRefs.has(sc.imageUrl)) {
+          sc.imageUrl = oldBrokenRefs.get(sc.imageUrl);
+        }
+        if (Array.isArray(sc.hoverImages)) {
+          sc.hoverImages = sc.hoverImages.map(u => oldBrokenRefs.get(u) || u);
+        }
+      }
+
+      if (touchedRef && String(CCF.S.key) === sid && CCF.S.proj && CCF.ui && typeof CCF.ui.writeProject === 'function') {
+        try { CCF.ui.writeProject(CCF.S.proj); } catch (_) {}
+      }
+      if (scFixed > 0) {
+        invalidateUnified(sid, false);
+        if (typeof window.syncScenarioAssetCatalog === 'function') {
+          try { window.syncScenarioAssetCatalog(sc, { authoritative: false }); } catch (_) {}
+        }
+        if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+        repairedScenarios++;
+      }
+    }
+
+    if (repairedScenarios > 0) {
+      uCache = null;
+      if (!o.skipSave && typeof saveState === 'function') saveState();
+      if (!o.skipRefresh) {
+        try { if (typeof renderGalleryAll === 'function') renderGalleryAll(); } catch (_) {}
+        if (CCF.library) CCF.library.render();
+        if (AM.el) draw();
+      }
+    }
+    return { repairedScenarios, repairedItems };
+  }
+
+  CCF.assets = { openModal, closeModal, refreshModal, pickImage, pickAsset, pickAssets, pickAddFiles, addBrowserFiles, appendTagsToAsset, bulkUpdateTags, removeScenarioItems, removeItems: removeScenarioItems, copyCommonItemsToScenario, sendToLibrary: sendToLibraryFlow, mergeDuplicates: mergeDuplicatesFlow, remapFolders: remapFoldersFor, tagsOf, peekTags, hasTags, readAudioId3Batch: readAudioId3BatchAsync, ensureAudioTagsAsync: readAudioId3BatchAsync, tagBadges, usageBadge, usage, usageList, usageByCommonItem, scenariosUsingCommonAssets, commonAssetsUsedByScenario, invalidateUsage, addPaths, foldersOf: (p, k) => foldersOf(p, k), getUnifiedItems, invalidateUnified, pathExistsCached, primePathExistsBatch, markPathsExist, getScenarioLocalFileMap, getScenarioLocalFileMapAsync, discoverScenarioEntriesFromScanList, cleanupScenarioAssets, cleanupAllScenarioAssets, diagnoseBrokenAssetsAsync, repairBrokenAssetsAsync, syncAssetCatalog: (k, o) => (typeof window.syncScenarioAssetCatalog === 'function' ? window.syncScenarioAssetCatalog(scenarioOf(keyOr(k)), o) : []), countFor, moveIds, moveItems: moveIds, reorderUid, renameItem, editTags, norm, normFolder, folderLabel, assetImgTag, fillCloudAssetsIn, resolveScenarioLocalDocPath };
 })();

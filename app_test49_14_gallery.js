@@ -18,10 +18,11 @@ const galAnchor = { common: '', scenario: '' };
 let galDragFolder = null;
 const galChk = { img: new Set(), doc: new Set() };
 const galKept = { common: new Set(), scenario: new Set() };
-const GAL_ALL = '*', GAL_NONE = '__none__', GAL_PAGE_SIZE = 40;
+const GAL_ALL = '*', GAL_NONE = '__none__';
 let galEdit = null;
 const galDirty = { common: false, scenario: false };
-const galPageState = { common: null, scenario: null };
+const galVGrids = { common: null, scenario: null };
+const galScrollTop = { common: 0, scenario: 0 };
 const galIsTabActive = tabId => {
   const el = document.getElementById(tabId);
   if (el && el.classList && el.classList.contains('active')) return true;
@@ -59,7 +60,16 @@ window.imageFileToDataUrl = window.imageFileToDataUrl || (async function imageFi
     }
   });
 });
-const galFileUrl = p => { try { return require('url').pathToFileURL(p).href; } catch (_) { return ''; } };
+const galIsVirtualPath = p => /^(?:cloud-asset:|idb-asset:|doc-text:|missing-doc:|zipview:|https?:|data:|blob:)/i.test(String(p || '')) || !!(window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(p));
+const galIsCloudAssetPath = p => !!(p && ((window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(p)) || /^cloud-asset:\/\//i.test(String(p))));
+const galFileUrl = p => {
+  const s = String(p || '');
+  if (!s) return '';
+  if (/^(?:data:|blob:|https?:|file:)/i.test(s)) return s;
+  if (/^(?:cloud-asset|idb-asset|doc-text|missing-doc|zipview):/i.test(s)) return '';
+  if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON) return '';
+  try { return require('url').pathToFileURL(s).href; } catch (_) { return ''; }
+};
 const GAL_EXT_STRIP_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov|pdf|txt|md|html?|docx?|zip|json)$/i;
 const galStripAssetExt = n => (window.CCF && CCF.dnd && typeof CCF.dnd.stripAssetExt === 'function')
   ? CCF.dnd.stripAssetExt(n)
@@ -98,12 +108,11 @@ function galFolderOptionsHtml(paths, selected, exclude) {
 const galItemCat = it => (it && it._normCat !== undefined) ? it._normCat : (it ? (it._normCat = galNormCat(it.category)) : '');
 const galCatLabel = c => !c ? '（未分類）' : c;
 
-// 監視フォルダ画像の軽量サムネイルキャッシュ（長辺240px WebP Blob URL・上限600件LRU）
-const LOCAL_THUMB_MAX = 600, LOCAL_THUMB_DIM = 240;
+// 監視フォルダ画像の軽量サムネイルキャッシュ（長辺240px WebP Blob URL・上限400件LRU）
+const LOCAL_THUMB_MAX = 400, LOCAL_THUMB_DIM = 240;
 const localThumbCache = new Map();
 const localThumbPending = new Set();
-const localThumbQueue = [];
-let localThumbActive = 0;
+let localThumbGen = 0;
 
 function galGetLocalThumbUrl(p) {
   if (!p) return '';
@@ -131,46 +140,131 @@ function galSetLocalThumbUrl(p, blobUrl) {
   localThumbCache.set(p, blobUrl);
 }
 
-function galPumpLocalThumbQueue() {
-  while (localThumbActive < 2 && localThumbQueue.length) {
-    const task = localThumbQueue.shift();
-    if (!task) continue;
-    const { img, pathKey } = task;
-    if (localThumbCache.has(pathKey)) { localThumbPending.delete(pathKey); continue; }
-    localThumbActive++;
-    const finish = () => { localThumbPending.delete(pathKey); localThumbActive--; if (localThumbQueue.length) setTimeout(galPumpLocalThumbQueue, 0); };
-    try {
-      const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
-      if (!w || !h || (w <= LOCAL_THUMB_DIM && h <= LOCAL_THUMB_DIM)) { finish(); continue; }
-      const scale = LOCAL_THUMB_DIM / Math.max(w, h);
-      const cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
-      const canvas = document.createElement('canvas');
-      canvas.width = cw; canvas.height = ch;
-      const ctx2d = canvas.getContext('2d');
-      if (!ctx2d) { finish(); continue; }
-      ctx2d.drawImage(img, 0, 0, cw, ch);
-      canvas.toBlob(blob => {
-        try {
-          if (blob) galSetLocalThumbUrl(pathKey, URL.createObjectURL(blob));
-        } catch (_) { }
-        finish();
-      }, 'image/webp', 0.72);
-    } catch (_) {
-      finish();
+function galCancelAllLocalThumbs() {
+  if (window.TakuBgScheduler && typeof window.TakuBgScheduler.cancelWhere === 'function') {
+    window.TakuBgScheduler.cancelWhere(k => k.startsWith('gal-thumb:'));
+  }
+  localThumbPending.clear();
+}
+
+function galCancelLocalThumbsOutside(keepPathSet) {
+  if (!localThumbPending.size) return;
+  const keep = keepPathSet instanceof Set ? keepPathSet : null;
+  for (const p of [...localThumbPending]) {
+    if (keep && keep.has(p)) continue;
+    localThumbPending.delete(p);
+    if (window.TakuBgScheduler && typeof window.TakuBgScheduler.cancel === 'function') {
+      window.TakuBgScheduler.cancel('gal-thumb:' + p);
     }
   }
 }
 
+function galClearLocalThumbCache() {
+  localThumbGen++;
+  for (const url of localThumbCache.values()) {
+    if (url) { try { URL.revokeObjectURL(url); } catch (_) { } }
+  }
+  localThumbCache.clear();
+  galCancelAllLocalThumbs();
+}
+
+async function galReadThumbSourceBlob(img, pathKey) {
+  if (typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && typeof fs !== 'undefined' && fs && fs.promises && pathKey && !/^(?:data:|blob:|https?:|file:)/i.test(pathKey)) {
+    try {
+      const buf = await fs.promises.readFile(pathKey);
+      if (buf && buf.length) return new Blob([buf]);
+    } catch (_) {}
+  }
+  const src = img && (img.currentSrc || img.src);
+  if (src && typeof fetch === 'function') {
+    try {
+      const res = await fetch(src);
+      if (res && res.ok) return await res.blob();
+    } catch (_) {}
+  }
+  return null;
+}
+
+async function galFallbackCanvasThumb(img, pathKey, gen, ctx) {
+  if (ctx && ctx.canceled) return;
+  if (window.TakuBgScheduler && typeof window.TakuBgScheduler.isUserBusy === 'function' && window.TakuBgScheduler.isUserBusy()) {
+    await window.TakuBgScheduler.waitUntilIdle(350);
+  }
+  if ((ctx && ctx.canceled) || gen !== localThumbGen || localThumbCache.has(pathKey) || !img || !img.isConnected) return;
+  const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
+  if (!w || !h || (w <= LOCAL_THUMB_DIM && h <= LOCAL_THUMB_DIM)) return;
+  const scale = LOCAL_THUMB_DIM / Math.max(w, h);
+  const cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw; canvas.height = ch;
+  const ctx2d = canvas.getContext('2d', { alpha: true });
+  if (!ctx2d) return;
+  ctx2d.clearRect(0, 0, cw, ch);
+  ctx2d.drawImage(img, 0, 0, cw, ch);
+  const blob = await new Promise(r => canvas.toBlob(r, 'image/webp', 0.72));
+  if (blob && gen === localThumbGen && !(ctx && ctx.canceled)) {
+    galSetLocalThumbUrl(pathKey, URL.createObjectURL(blob));
+    if (img.isConnected) img.removeAttribute('data-thumb-path');
+  }
+}
+
 function galScheduleLocalThumb(img) {
-  if (!img || !img.dataset) return;
+  if (!img || !img.dataset || !img.isConnected) return;
   const pathKey = img.dataset.thumbPath;
   if (!pathKey || localThumbCache.has(pathKey) || localThumbPending.has(pathKey)) return;
   if (!img.complete || !img.naturalWidth) return;
   if (img.naturalWidth <= LOCAL_THUMB_DIM && img.naturalHeight <= LOCAL_THUMB_DIM) return;
+  const gen = localThumbGen;
   localThumbPending.add(pathKey);
-  localThumbQueue.push({ img, pathKey });
-  galPumpLocalThumbQueue();
+
+  const runJob = async (ctx) => {
+    try {
+      if ((ctx && ctx.canceled) || gen !== localThumbGen || localThumbCache.has(pathKey) || !img.isConnected) return;
+      if (window.TakuWebpWorker && window.TakuWebpWorker.hasWorker()) {
+        const srcBlob = await galReadThumbSourceBlob(img, pathKey);
+        if ((ctx && ctx.canceled) || gen !== localThumbGen || localThumbCache.has(pathKey) || !img.isConnected) return;
+        if (srcBlob) {
+          const wRes = await window.TakuWebpWorker.convert(srcBlob, {
+            maxDim: LOCAL_THUMB_DIM,
+            quality: 0.72,
+            skipIfSmall: true,
+            direct: true
+          });
+          if (wRes && wRes.skipped) {
+            if (img.isConnected) img.removeAttribute('data-thumb-path');
+            return;
+          }
+          if (wRes && wRes.blob && gen === localThumbGen && !(ctx && ctx.canceled)) {
+            galSetLocalThumbUrl(pathKey, URL.createObjectURL(wRes.blob));
+            if (img.isConnected) img.removeAttribute('data-thumb-path');
+            return;
+          }
+        }
+      }
+      await galFallbackCanvasThumb(img, pathKey, gen, ctx);
+    } catch (_) {
+    } finally {
+      localThumbPending.delete(pathKey);
+    }
+  };
+
+  if (window.TakuBgScheduler && typeof window.TakuBgScheduler.enqueue === 'function') {
+    window.TakuBgScheduler.enqueue(runJob, {
+      priority: 'high',
+      key: 'gal-thumb:' + pathKey
+    });
+  } else {
+    void runJob({ canceled: false });
+  }
 }
+
+window.TakuLocalThumb = {
+  getUrl: galGetLocalThumbUrl,
+  has: p => !!p && localThumbCache.has(p),
+  schedule: galScheduleLocalThumb,
+  cancelOutside: galCancelLocalThumbsOutside,
+  clear: galClearLocalThumbCache
+};
 const galHasTag = (tags, t) => {
   const tl = String(t || '').toLowerCase();
   return (tags || []).some(x => String(x).toLowerCase() === tl);
@@ -204,7 +298,14 @@ function galCtx(scope) {
     cats: sc.imageCategories,
     items: sc.images,
     save: () => {
-      try { if (window.CCF && CCF.assets && CCF.assets.invalidateUnified) CCF.assets.invalidateUnified(String(sc.id), false); } catch (_) { }
+      try {
+        if (typeof window.computeScenarioUsedAssetIds === 'function') sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+        if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+        if (window.CCF && CCF.assets) {
+          if (CCF.assets.invalidateUnified) CCF.assets.invalidateUnified(String(sc.id), false);
+          if (CCF.assets.invalidateUsage) CCF.assets.invalidateUsage();
+        }
+      } catch (_) { }
       saveState();
       try { if (window.CCF && CCF.library) CCF.library.render(); if (CCF.assets && CCF.assets.refreshModal) CCF.assets.refreshModal(); } catch (_) { }
     },
@@ -307,18 +408,128 @@ function galVisibleItems(scope, items) {
 
 function galIcon(r) { return r.type === 'image' ? '🖼️' : r.type === 'audio' ? '🎵' : r.type === 'pdf' ? '📄' : r.type === 'zip' ? '📦' : '📃'; }
 
+function galItemHasLocalRealPath(it) {
+  if (!it || it.missing) return false;
+  const p = String(it.path || '');
+  if (!p || galIsVirtualPath(p)) return false;
+  if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON) return false;
+  if (window.CCF && CCF.assets && typeof CCF.assets.pathExistsCached === 'function') {
+    return !!CCF.assets.pathExistsCached(p);
+  }
+  return true;
+}
+
+function galCloudRefOf(it) {
+  if (!it) return '';
+  const p = String(it.path || '');
+  if (galIsCloudAssetPath(p)) return p;
+  if (it.cloudSha) return 'cloud-asset://' + it.cloudSha + '/' + encodeURIComponent(it.origName || it.name || 'image');
+  return '';
+}
+
+function galFallbackAttrs(it) {
+  if (!it) return '';
+  const parts = [];
+  const nm = it.name || it.origName || '';
+  if (nm) parts.push(`data-fb-name="${escapeHTML(nm)}"`);
+  if (it.dataUrl) parts.push(`data-fb-data="${escapeHTML(it.dataUrl)}"`);
+  if (it.path && !galIsCloudAssetPath(it.path)) parts.push(`data-fb-path="${escapeHTML(it.path)}"`);
+  const cloudRef = galCloudRefOf(it);
+  if (cloudRef) parts.push(`data-fb-cloud="${escapeHTML(cloudRef)}"`);
+  return parts.join(' ');
+}
+
+function galImgTagHtml(it, opts) {
+  const o = opts || {};
+  const cls = o.cls ? String(o.cls) : '';
+  const clsAttr = cls ? ` class="${escapeHTML(cls)}"` : '';
+  const extra = o.extra ? String(o.extra) : 'alt="" loading="lazy" decoding="async" draggable="false"';
+  const fullRes = !!o.fullRes;
+  const fbAttrs = galFallbackAttrs(it);
+  const fbTail = fbAttrs ? (' ' + fbAttrs) : '';
+  const itemPath = String((it && it.path) || '');
+  const itemData = String((it && it.dataUrl) || '');
+  const cloudRef = galCloudRefOf(it);
+  const isIdbAsset = !!(itemPath && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(itemPath));
+  const dataHash = itemData.startsWith('@img:') ? itemData.slice(5) : '';
+  const dataMissingLocally = !!(dataHash && window.hasLocalImageHash && !window.hasLocalImageHash(dataHash));
+
+  // 1. ローカル実ファイルが存在する path（@img: が端末内に無い場合も含めローカル実ファイルを最優先）
+  if (galItemHasLocalRealPath(it)) {
+    const localSrc = (!fullRes && galGetLocalThumbUrl(itemPath)) || galFileUrl(itemPath);
+    if (localSrc) {
+      const thumbAttr = (!fullRes && !localThumbCache.has(itemPath)) ? ` data-thumb-path="${escapeHTML(itemPath)}"` : '';
+      return `<img${clsAttr} src="${escapeHTML(localSrc)}"${thumbAttr}${fbTail} ${extra}>`;
+    }
+  }
+  // 2. dataUrl（@img: / data: / blob:）
+  if (itemData && !(dataMissingLocally && cloudRef && typeof window.cloudImagesReady !== 'undefined' && !window.cloudImagesReady)) {
+    return `<img${clsAttr} ${imgAttr(itemData)}${fbTail} ${extra}>`;
+  }
+  // 3. cloud-asset://（または cloudSha）
+  if (cloudRef) {
+    if (window.CCF && CCF.assets && typeof CCF.assets.assetImgTag === 'function') {
+      return CCF.assets.assetImgTag(cloudRef, cls, `${fbAttrs} ${extra}`.trim());
+    }
+    const ph = typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : '';
+    return `<img${clsAttr} src="${ph}" data-cloud-asset="${escapeHTML(cloudRef)}"${fbTail} ${extra}>`;
+  }
+  // 4. idb-asset://（WebBridge.isAssetRef）
+  if (isIdbAsset) {
+    const peeked = (WebBridge.peekAssetUrl && WebBridge.peekAssetUrl(itemPath)) || '';
+    if (peeked) return `<img${clsAttr} src="${escapeHTML(peeked)}"${fbTail} ${extra}>`;
+    const ph = typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : '';
+    return `<img${clsAttr} src="${ph}" data-idb-asset="${escapeHTML(itemPath)}"${fbTail} ${extra}>`;
+  }
+  if (itemData) {
+    return `<img${clsAttr} ${imgAttr(itemData)}${fbTail} ${extra}>`;
+  }
+  const dispNm = (it && it.name) || '';
+  return `<div class="${cls ? escapeHTML(cls) + ' ' : ''}gal-icon-box gal-img-fallback" title="${escapeHTML(dispNm ? dispNm + '（🖼️ 未取得）' : '🖼️ 未取得')}"><span class="gal-fb-ico">🖼️</span><span class="gal-fb-badge">未取得</span>${dispNm ? `<span class="gal-fb-name">${escapeHTML(dispNm)}</span>` : ''}</div>`;
+}
+
+async function galFillAsyncAssetsIn(container) {
+  if (!container) return;
+  if (window.CCF && CCF.assets && typeof CCF.assets.fillCloudAssetsIn === 'function') {
+    await CCF.assets.fillCloudAssetsIn(container);
+    return;
+  }
+  if (window.WebBridge && typeof WebBridge.getAssetUrl === 'function') {
+    for (const img of container.querySelectorAll('img[data-idb-asset]')) {
+      const ref = img.dataset.idbAsset;
+      if (!ref) continue;
+      try {
+        const u = await WebBridge.getAssetUrl(ref);
+        if (u && img.isConnected) {
+          img.src = u;
+          img.removeAttribute('data-idb-asset');
+        } else if (!u && img.isConnected && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+          window.TakuImgSelfHeal.handleError(img);
+        }
+      } catch (_) {
+        if (img.isConnected && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+          window.TakuImgSelfHeal.handleError(img);
+        }
+      }
+    }
+  }
+}
+
 const galItemThumbUrl = it => {
-  if (it.type !== 'image' || it.missing) return '';
+  if (!it || it.type !== 'image' || it.missing) return '';
+  if (galItemHasLocalRealPath(it)) return galGetLocalThumbUrl(it.path) || galFileUrl(it.path);
   if (it.dataUrl) return it.dataUrl;
+  if (galCloudRefOf(it)) return galCloudRefOf(it);
+  if (it.path && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(it.path)) return WebBridge.peekAssetUrl(it.path) || it.path;
   if (!it.path) return '';
   return galGetLocalThumbUrl(it.path) || galFileUrl(it.path);
 };
 
 function galRenderCardHtml(scope, it, selTags, isLibPlaying) {
-  const thumbSrc = galItemThumbUrl(it);
-  const thumbAttr = (!it.dataUrl && it.path && !localThumbCache.has(it.path)) ? ` data-thumb-path="${escapeHTML(it.path)}"` : '';
-  const media = (it.type === 'image' && thumbSrc)
-    ? `<img ${it.dataUrl ? imgAttr(it.dataUrl) : `src="${escapeHTML(thumbSrc)}"${thumbAttr}`} alt="${escapeHTML(it.name)}" loading="lazy" decoding="async" draggable="false">`
+  const media = it.type === 'image'
+    ? (it.missing
+      ? `<div class="gal-icon-box gal-img-fallback" title="${escapeHTML(it.name + '（🖼️ 未取得）')}"><span class="gal-fb-ico">🖼️</span><span class="gal-fb-badge">未取得</span><span class="gal-fb-name">${escapeHTML(it.name)}</span></div>`
+      : galImgTagHtml(it, { extra: `alt="${escapeHTML(it.name)}" loading="lazy" decoding="async" draggable="false"` }))
     : `<div class="gal-icon-box">${galIcon(it)}</div>`;
   const playBtn = (it.type === 'audio' && it.path) ? `<div class="gal-acts"><button type="button" class="gal-act" data-gal="play" data-path="${escapeHTML(it.path)}" title="試聴">${isLibPlaying(it.path) ? '■' : '▶'}</button></div>` : '';
   const editBtn = `<button type="button" class="gal-edit-btn" data-gal="edit-item" data-gscope="${scope}" data-gid="${escapeHTML(it.uid)}" title="詳細・編集（ダブルクリックでも開けます）">✏️</button>`;
@@ -478,76 +689,158 @@ function galBreadcrumbHtml(scope, curCat, visLen) {
   return `<div class="gal-bc">${parts}</div>`;
 }
 
-function galleryBodyHtml(scope, ctx, d) {
-  const { allItems, tree, curCat, f, selTags, byCat, visible, isFolderView, showFolderCards, countOf, descItemsOf } = d;
+function galDestroyVGrid(scope) {
+  const entry = galVGrids[scope];
+  if (entry && entry.vg) {
+    try { entry.vg.destroy(); } catch (_) { }
+  }
+  galVGrids[scope] = null;
+}
+
+function galRenderFolderCardHtml(scope, fe) {
+  let repImg = null;
+  for (let i = 0; i < fe.items.length; i++) {
+    const cand = fe.items[i];
+    if (cand && cand.type === 'image' && !cand.missing && galItemThumbUrl(cand)) {
+      repImg = cand;
+      break;
+    }
+  }
+  let thumbHtml = '';
+  if (repImg) {
+    thumbHtml = `<div class="gal-folder-thumb">${galImgTagHtml(repImg, { extra: 'alt="" loading="lazy" decoding="async" draggable="false"' })}</div>`;
+  } else if (fe.items.length) {
+    thumbHtml = `<div class="gal-folder-thumb ico">${galIcon(fe.items[0])}</div>`;
+  } else {
+    thumbHtml = `<div class="gal-folder-thumb ico">📁</div>`;
+  }
+  const editActs = fe.isCustom
+    ? `<div class="gal-folder-acts"><button type="button" class="gal-mini" data-gal="add-sub" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="この中に小フォルダを作成">＋</button><button type="button" class="gal-mini" data-gal="rename" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="フォルダ名を変更">✎</button><button type="button" class="gal-mini" data-gal="move-cat" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="別の親フォルダへ移動">⤴</button><button type="button" class="gal-mini" data-gal="del-cat" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="フォルダを削除">✕</button></div>`
+    : '';
+  const isEditingFolder = fe.isCustom && galEdit && galEdit.scope === scope && galEdit.cat === fe.key;
+  const subBadge = fe.childCount ? `<span class="gal-folder-subcnt" title="小フォルダ ${fe.childCount}件">📂${fe.childCount}</span>` : '';
+  const nameHtml = isEditingFolder
+    ? `<input type="text" class="gal-rename" value="${escapeHTML(galBaseOf(fe.key))}">`
+    : `<span class="gal-folder-name">📁 ${escapeHTML(fe.label)}</span>${subBadge}<span class="gal-folder-cnt">${fe.items.length}件</span>`;
+  return `<div class="gal-folder-card"${fe.isCustom ? ' draggable="true"' : ''} data-gal="open-folder" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="${escapeHTML(fe.key === GAL_NONE ? fe.label : fe.key)}（${fe.items.length}件）">
+    <div class="gal-folder-thumbs">${thumbHtml}</div>
+    <div class="gal-folder-info">${nameHtml}</div>
+    ${editActs}
+  </div>`;
+}
+
+function galBuildFolderEntries(scope, d) {
+  const { tree, f, byCat, countOf, descItemsOf } = d;
+  const rootNodes = tree.roots.filter(n => countOf(n.path) > 0 || n.children.length > 0 || (!f.type && galKept[scope].has(n.path)));
+  const folderEntries = rootNodes.map(n => ({ key: n.path, label: galBaseOf(n.path), items: descItemsOf(n.path), childCount: n.children.length, isCustom: true }));
+  const noneItems = byCat.get(GAL_NONE) || [];
+  if (noneItems.length) folderEntries.push({ key: GAL_NONE, label: '（未分類）', items: noneItems, childCount: 0, isCustom: false });
+  return folderEntries;
+}
+
+function galMountVGrid(scope, rootEl, ctx, d, resetScroll) {
+  const hostEl = rootEl && rootEl.querySelector(`[data-gal-vgrid="${scope}"]`);
+  if (!hostEl) return;
+  const isFolders = !!d.showFolderCards;
+  const wantKind = isFolders ? 'folders' : 'items';
+  const items = isFolders ? galBuildFolderEntries(scope, d) : d.visible;
   const isLibPlaying = p => window.CCF && CCF.library && CCF.library.isPlaying && CCF.library.isPlaying(p);
+  const existing = galVGrids[scope];
+
+  if (existing && existing.vg && !existing.vg._destroyed && existing.host === hostEl && existing.kind === wantKind) {
+    existing.selTags = d.selTags;
+    existing.isLibPlaying = isLibPlaying;
+    existing.vg.setItems(items, { resetScroll: !!resetScroll });
+    return;
+  }
+
+  galDestroyVGrid(scope);
+  if (typeof window.TakuVirtualGrid !== 'function') {
+    hostEl.innerHTML = isFolders
+      ? (items.map(fe => galRenderFolderCardHtml(scope, fe)).join('') || '<div class="gal-empty">表示できるフォルダがありません</div>')
+      : (items.map(it => galRenderCardHtml(scope, it, d.selTags, isLibPlaying)).join('') || `<div class="gal-empty">表示できる${escapeHTML(ctx.label)}素材がありません</div>`);
+    void galFillAsyncAssetsIn(hostEl);
+    return;
+  }
+
+  const scrollContainer = scope === 'common'
+    ? (document.getElementById('mainArea') || window)
+    : (rootEl.querySelector(`.gal-drop[data-gdrop="${scope}"]`) || window);
+  const stateRef = { kind: wantKind, host: hostEl, selTags: d.selTags, isLibPlaying, vg: null };
+  const emptyHtml = isFolders
+    ? '<div class="gal-empty">表示できるフォルダがありません（右上の「📂 監視フォルダ選択」からフォルダを指定するか、素材をドロップしてください）</div>'
+    : `<div class="gal-empty">表示できる${escapeHTML(ctx.label)}素材がありません（PCからドラッグ＆ドロップで追加／未指定時は自動仕分け・未分類へ格納）</div>`;
+
+  const vg = new window.TakuVirtualGrid({
+    scrollContainer,
+    host: hostEl,
+    items: [],
+    mode: 'grid',
+    minColWidth: isFolders ? 175 : 120,
+    rowHeight: isFolders ? 185 : 158,
+    gap: isFolders ? 12 : 10,
+    overscanRows: 2,
+    fixedRowHeight: true,
+    emptyHtml,
+    renderItem: item => isFolders
+      ? galRenderFolderCardHtml(scope, item)
+      : galRenderCardHtml(scope, item, stateRef.selTags, stateRef.isLibPlaying),
+    onBeforeRangeChange: info => {
+      if (!stateRef.vg) return;
+      const keepPaths = new Set();
+      const slice = stateRef.vg.items.slice(info.startIndex, info.endIndex);
+      if (isFolders) {
+        for (const fe of slice) {
+          if (!fe || !Array.isArray(fe.items)) continue;
+          let added = 0;
+          for (const sub of fe.items) {
+            if (sub && sub.type === 'image' && !sub.missing && sub.path && !galIsVirtualPath(sub.path)) {
+              keepPaths.add(sub.path);
+              if (++added >= 4) break;
+            }
+          }
+        }
+      } else {
+        for (const it of slice) {
+          if (it && it.type === 'image' && !it.missing && it.path && !galIsVirtualPath(it.path)) {
+            keepPaths.add(it.path);
+          }
+        }
+      }
+      galCancelLocalThumbsOutside(keepPaths);
+    },
+    onAfterRender: info => {
+      if (hostEl) {
+        hostEl.querySelectorAll('img[data-thumb-path]').forEach(img => {
+          if (img.complete && img.naturalWidth) galScheduleLocalThumb(img);
+        });
+      }
+      if (!isFolders && IS_ELECTRON && window.CCF && CCF.library && CCF.library.ensureAudioTags && stateRef.vg) {
+        const slice = stateRef.vg.items.slice(info.startIndex, info.endIndex);
+        if (slice.some(it => it && it.type === 'audio' && it.path)) {
+          CCF.library.ensureAudioTags(slice.slice(0, 50));
+        }
+      }
+      void galFillAsyncAssetsIn(hostEl);
+    }
+  });
+  stateRef.vg = vg;
+  galVGrids[scope] = stateRef;
+  vg.setItems(items, { resetScroll: !!resetScroll });
+}
+
+function galleryBodyHtml(scope, ctx, d) {
+  const { allItems, tree, curCat, visible, isFolderView, showFolderCards, countOf } = d;
 
   const chkIds = visible.filter(it => galChk.img.has(it.uid)).map(it => it.uid);
   const allVisibleChecked = visible.length > 0 && chkIds.length === visible.length;
   const totalSelectedInScope = allItems.filter(it => galChk.img.has(it.uid)).length;
 
-  let bodyGridHtml = '';
-  if (galPageState[scope] && galPageState[scope].obs) {
-    try { galPageState[scope].obs.disconnect(); } catch (_) { }
-  }
   if (showFolderCards) {
-    galPageState[scope] = null;
-    const rootNodes = tree.roots.filter(n => countOf(n.path) > 0 || n.children.length > 0 || (!f.type && galKept[scope].has(n.path)));
-    const folderEntries = rootNodes.map(n => ({ key: n.path, label: galBaseOf(n.path), items: descItemsOf(n.path), childCount: n.children.length, isCustom: true }));
-    const noneItems = byCat.get(GAL_NONE) || [];
-    if (noneItems.length) folderEntries.push({ key: GAL_NONE, label: '（未分類）', items: noneItems, childCount: 0, isCustom: false });
-
-    const fCards = folderEntries.map(fe => {
-      let repImg = null, repSrc = '';
-      for (let i = 0; i < fe.items.length; i++) {
-        const cand = fe.items[i];
-        if (cand && cand.type === 'image' && !cand.missing) {
-          const s = galItemThumbUrl(cand);
-          if (s) { repImg = cand; repSrc = s; break; }
-        }
-      }
-      let thumbHtml = '';
-      if (repImg && repSrc) {
-        const thumbAttr = (!repImg.dataUrl && repImg.path && !localThumbCache.has(repImg.path)) ? ` data-thumb-path="${escapeHTML(repImg.path)}"` : '';
-        thumbHtml = `<div class="gal-folder-thumb"><img ${repImg.dataUrl ? imgAttr(repImg.dataUrl) : `src="${escapeHTML(repSrc)}"${thumbAttr}`} alt="" loading="lazy" decoding="async" draggable="false"></div>`;
-      } else if (fe.items.length) {
-        thumbHtml = `<div class="gal-folder-thumb ico">${galIcon(fe.items[0])}</div>`;
-      } else {
-        thumbHtml = `<div class="gal-folder-thumb ico">📁</div>`;
-      }
-      const editActs = fe.isCustom
-        ? `<div class="gal-folder-acts"><button type="button" class="gal-mini" data-gal="add-sub" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="この中に小フォルダを作成">＋</button><button type="button" class="gal-mini" data-gal="rename" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="フォルダ名を変更">✎</button><button type="button" class="gal-mini" data-gal="move-cat" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="別の親フォルダへ移動">⤴</button><button type="button" class="gal-mini" data-gal="del-cat" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="フォルダを削除">✕</button></div>`
-        : '';
-      const isEditingFolder = fe.isCustom && galEdit && galEdit.scope === scope && galEdit.cat === fe.key;
-      const subBadge = fe.childCount ? `<span class="gal-folder-subcnt" title="小フォルダ ${fe.childCount}件">📂${fe.childCount}</span>` : '';
-      const nameHtml = isEditingFolder
-        ? `<input type="text" class="gal-rename" value="${escapeHTML(galBaseOf(fe.key))}">`
-        : `<span class="gal-folder-name">📁 ${escapeHTML(fe.label)}</span>${subBadge}<span class="gal-folder-cnt">${fe.items.length}件</span>`;
-      return `<div class="gal-folder-card"${fe.isCustom ? ' draggable="true"' : ''} data-gal="open-folder" data-gscope="${scope}" data-gcat="${escapeHTML(fe.key)}" title="${escapeHTML(fe.key === GAL_NONE ? fe.label : fe.key)}（${fe.items.length}件）">
-        <div class="gal-folder-thumbs">${thumbHtml}</div>
-        <div class="gal-folder-info">${nameHtml}</div>
-        ${editActs}
-      </div>`;
-    }).join('');
-    bodyGridHtml = `<div class="gal-folder-grid">${fCards || `<div class="gal-empty">表示できるフォルダがありません（右上の「📂 監視フォルダ選択」からフォルダを指定するか、素材をドロップしてください）</div>`}</div>`;
-    return `<div class="gal-drop" data-gdrop="${scope}">${bodyGridHtml}</div>`;
+    return `<div class="gal-drop" data-gdrop="${scope}"><div class="gal-folder-grid" data-gal-vgrid="${scope}" data-gal-vkind="folders"></div></div>`;
   }
 
-  const initialCount = Math.min(GAL_PAGE_SIZE, visible.length);
-  const initialSlice = visible.slice(0, initialCount);
-  if (IS_ELECTRON && window.CCF && CCF.library && CCF.library.ensureAudioTags && initialSlice.some(it => it.type === 'audio' && it.path)) {
-    CCF.library.ensureAudioTags(initialSlice.slice(0, 50));
-  }
-  const initialCards = initialSlice.map(it => galRenderCardHtml(scope, it, selTags, isLibPlaying)).join('');
-  const rem = visible.length - initialCount;
-  const moreHtml = rem > 0
-    ? `<div class="gal-more-wrap" data-gal-morewrap="${scope}"><button type="button" class="btn-sort" data-gal="load-more" data-gscope="${scope}">さらに${GAL_PAGE_SIZE}件を表示（残り${rem}件）</button></div>`
-    : '';
-  galPageState[scope] = rem > 0
-    ? { list: visible, offset: initialCount, selTags: selTags.slice(), isLibPlaying, obs: null }
-    : null;
-  const emptyHtml = `<div class="gal-empty">表示できる${ctx.label}素材がありません（PCからドラッグ＆ドロップで追加／未指定時は自動仕分け・未分類へ格納）</div>`;
-  bodyGridHtml = `<div class="gal-grid">${initialCards ? (initialCards + moreHtml) : emptyHtml}</div>`;
+  const bodyGridHtml = `<div class="gal-grid" data-gal-vgrid="${scope}" data-gal-vkind="items"></div>`;
 
   const isCustomOpen = curCat !== GAL_ALL && curCat !== GAL_NONE;
   const isEditingOpen = isCustomOpen && galEdit && galEdit.scope === scope && galEdit.cat === curCat;
@@ -598,10 +891,10 @@ function galleryBodyHtml(scope, ctx, d) {
   </div>`;
 }
 
-function galleryHtml(scope) {
-  const ctx = galCtx(scope);
+function galleryHtml(scope, preCtx, preData) {
+  const ctx = preCtx || galCtx(scope);
   if (!ctx) return '<div class="gal-note">※ このシナリオを先にDBに保存すると、登録素材の一覧や管理が使えます</div>';
-  const d = galComputeViewData(scope, ctx);
+  const d = preData || galComputeViewData(scope, ctx);
   const { allItems, curCat, f, selTags, allTags, isFolderView, tagOpen } = d;
   const watchRoot = (window.CCF && CCF.library && CCF.library.state && CCF.library.state.root) ? CCF.library.state.root : '';
   const watchBase = watchRoot ? ((typeof path !== 'undefined' && path && path.basename) ? path.basename(watchRoot) : (String(watchRoot).split(/[\\/]/).filter(Boolean).pop() || watchRoot)) : '';
@@ -667,43 +960,6 @@ function galleryHtml(scope) {
       ${(f.q || selTags.length || f.type || f.usedScn) ? `<button type="button" class="btn-sort" data-gal="clear-filt" data-gscope="${scope}">✕ 条件クリア</button>` : ''}
     </div>
     <div class="gal-body" data-gal-body="${scope}">${galleryBodyHtml(scope, ctx, d)}</div>`;
-}
-
-function galAppendMore(scope) {
-  const st = galPageState[scope];
-  if (!st || st.offset >= st.list.length) return;
-  const hostId = scope === 'common' ? 'galleryTab' : 'scenarioGallery';
-  const host = document.getElementById(hostId);
-  const moreWrap = host && host.querySelector(`[data-gal-morewrap="${scope}"]`);
-  if (!moreWrap) return;
-  const nextChunk = st.list.slice(st.offset, st.offset + GAL_PAGE_SIZE);
-  if (IS_ELECTRON && window.CCF && CCF.library && CCF.library.ensureAudioTags && nextChunk.some(it => it.type === 'audio' && it.path)) {
-    CCF.library.ensureAudioTags(nextChunk.slice(0, 50));
-  }
-  const html = nextChunk.map(it => galRenderCardHtml(scope, it, st.selTags, st.isLibPlaying)).join('');
-  moreWrap.insertAdjacentHTML('beforebegin', html);
-  st.offset += nextChunk.length;
-  const rem = st.list.length - st.offset;
-  if (rem <= 0) {
-    if (st.obs) { try { st.obs.disconnect(); } catch (_) { } st.obs = null; }
-    moreWrap.remove();
-    galPageState[scope] = null;
-  } else {
-    const btn = moreWrap.querySelector(`[data-gal="load-more"]`);
-    if (btn) btn.textContent = `さらに${GAL_PAGE_SIZE}件を表示（残り${rem}件）`;
-  }
-}
-
-function attachGalleryPager(scope, rootEl) {
-  const st = galPageState[scope];
-  if (!st || !rootEl) return;
-  const moreWrap = rootEl.querySelector(`[data-gal-morewrap="${scope}"]`);
-  if (!moreWrap || typeof IntersectionObserver !== 'function') return;
-  const obs = new IntersectionObserver(entries => {
-    if (entries.some(en => en.isIntersecting)) galAppendMore(scope);
-  }, { root: null, rootMargin: '240px' });
-  obs.observe(moreWrap);
-  st.obs = obs;
 }
 
 const docsAbs = rel => rel ? path.resolve(DATA_ROOT, rel) : '';
@@ -841,10 +1097,18 @@ function renderGalleryScope(scope) {
   const id = scope === 'common' ? 'galleryTab' : 'scenarioGallery';
   const el = document.getElementById(id);
   if (!el) return;
+  galDestroyVGrid(scope);
   try {
-    el.innerHTML = galleryHtml(scope);
+    const ctx = galCtx(scope);
+    if (!ctx) {
+      el.innerHTML = '<div class="gal-note">※ このシナリオを先にDBに保存すると、登録素材の一覧や管理が使えます</div>';
+      el.dataset.galReady = '1';
+      return;
+    }
+    const d = galComputeViewData(scope, ctx);
+    el.innerHTML = galleryHtml(scope, ctx, d);
     el.dataset.galReady = '1';
-    attachGalleryPager(scope, el);
+    galMountVGrid(scope, el, ctx, d, false);
   } catch (e) {
     console.error('gallery render error', id, e);
     el.innerHTML = '<div class="gal-note">※ 描画エラー: ' + escapeHTML(String(e && e.message || e)) + '</div>';
@@ -858,11 +1122,30 @@ function renderGalleryGridOnly(scope) {
   const bodyEl = el.querySelector(`[data-gal-body="${scope}"]`);
   if (!bodyEl) return renderGalleryScope(scope);
   const ctx = galCtx(scope);
-  if (!ctx) { bodyEl.innerHTML = '<div class="gal-note">※ このシナリオを先にDBに保存すると、登録素材の一覧や管理が使えます</div>'; return; }
+  if (!ctx) {
+    galDestroyVGrid(scope);
+    bodyEl.innerHTML = '<div class="gal-note">※ このシナリオを先にDBに保存すると、登録素材の一覧や管理が使えます</div>';
+    return;
+  }
   const d = galComputeViewData(scope, ctx);
   try {
-    bodyEl.innerHTML = galleryBodyHtml(scope, ctx, d);
-    attachGalleryPager(scope, bodyEl);
+    const wantKind = d.showFolderCards ? 'folders' : 'items';
+    const existing = galVGrids[scope];
+    if (existing && existing.vg && !existing.vg._destroyed && existing.kind === wantKind && existing.host && existing.host.isConnected && bodyEl.contains(existing.host)) {
+      if (!d.showFolderCards) {
+        galUpdateBulkBarOnly(scope, d);
+        const navEl = bodyEl.querySelector('.gal-folder-nav');
+        if (navEl && !(galEdit && galEdit.scope === scope && galEdit.cat === d.curCat)) {
+          const curNode = navEl.querySelector('.gal-bc, .gal-folder-cur');
+          if (curNode) curNode.outerHTML = galBreadcrumbHtml(scope, d.curCat, d.visible.length);
+        }
+      }
+      galMountVGrid(scope, bodyEl, ctx, d, true);
+    } else {
+      galDestroyVGrid(scope);
+      bodyEl.innerHTML = galleryBodyHtml(scope, ctx, d);
+      galMountVGrid(scope, bodyEl, ctx, d, true);
+    }
     const tagBtn = el.querySelector(`[data-gal="toggle-tagbar"][data-gscope="${scope}"]`);
     if (tagBtn) {
       tagBtn.classList.toggle('on', !!d.tagOpen);
@@ -890,20 +1173,27 @@ function renderGalleryGridOnly(scope) {
     }
   } catch (e) {
     console.error('gallery grid render error', id, e);
+    galDestroyVGrid(scope);
     bodyEl.innerHTML = '<div class="gal-note">※ 描画エラー: ' + escapeHTML(String(e && e.message || e)) + '</div>';
   }
 }
 
-function galUpdateBulkBarOnly(scope) {
+function galUpdateBulkBarOnly(scope, preData) {
   const hostId = scope === 'common' ? 'galleryTab' : 'scenarioGallery';
   const el = document.getElementById(hostId);
   if (!el) return;
   const bar = el.querySelector('.gal-bulkbar');
   if (!bar) return;
-  const ctx = galCtx(scope);
-  if (!ctx) return;
-  const allItems = galUnifiedItems(scope, ctx);
-  const visible = galVisibleItems(scope, allItems);
+  let allItems, visible;
+  if (preData) {
+    allItems = preData.allItems;
+    visible = preData.visible;
+  } else {
+    const ctx = galCtx(scope);
+    if (!ctx) return;
+    allItems = galUnifiedItems(scope, ctx);
+    visible = galVisibleItems(scope, allItems);
+  }
   let checkedVis = 0;
   for (let i = 0; i < visible.length; i++) {
     if (galChk.img.has(visible[i].uid)) checkedVis++;
@@ -980,6 +1270,25 @@ function flushGalleryOnTabSwitch() {
     if (galDirty.common || !el || !el.dataset.galReady) {
       galDirty.common = false;
       renderGalleryScope('common');
+      const mainArea = document.getElementById('mainArea');
+      if (mainArea && galScrollTop.common > 0) {
+        mainArea.scrollTop = galScrollTop.common;
+        if (galVGrids.common && galVGrids.common.vg) galVGrids.common.vg.refresh(true);
+      }
+    } else if (galVGrids.common && galVGrids.common.vg) {
+      galVGrids.common.vg.refresh(true);
+    }
+  } else {
+    const el = document.getElementById('galleryTab');
+    const mainArea = document.getElementById('mainArea');
+    if (el && el.dataset.galReady) {
+      if (mainArea) galScrollTop.common = mainArea.scrollTop || 0;
+      galDestroyVGrid('common');
+      el.innerHTML = '';
+      delete el.dataset.galReady;
+      galDirty.common = true;
+    } else {
+      galDestroyVGrid('common');
     }
   }
   if (galIsTabActive('postTab')) {
@@ -989,7 +1298,14 @@ function flushGalleryOnTabSwitch() {
       galDirty.scenario = false;
       renderGalleryScope('scenario');
       renderDocsScope();
+    } else if (galVGrids.scenario && galVGrids.scenario.vg) {
+      galVGrids.scenario.vg.refresh(true);
     }
+  } else {
+    galDestroyVGrid('scenario');
+  }
+  if (!galIsTabActive('galleryTab') && !galIsTabActive('postTab') && !galIsTabActive('ccfTab')) {
+    galClearLocalThumbCache();
   }
 }
 function resetScenarioGalleryView() {
@@ -1125,7 +1441,11 @@ function galCollectDiskFiles(dirPath, rootName, depth, out) {
 }
 
 async function galleryDrop(scope, dropPayload, dropCat) {
-  const ctx = galCtx(scope); if (!ctx) return toast('先にシナリオをDBに保存してください');
+  let ctx = galCtx(scope); if (!ctx) return toast('先にシナリオをDBに保存してください');
+  if (ctx.sc && ctx.sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+    await window.ensureScenarioHydrated(ctx.sc.id);
+    ctx = galCtx(scope); if (!ctx) return;
+  }
   let added = 0, skipped = 0;
   const M = galM();
   const forceUnclassified = dropCat === GAL_NONE || (dropCat === undefined && galSel[scope] === GAL_NONE);
@@ -1247,33 +1567,41 @@ async function galleryDrop(scope, dropPayload, dropCat) {
     }
   }
 
-  if (commonNonImgs.length && window.CommonAssets && typeof window.CommonAssets.addNonImageFiles === 'function') {
-    added += await window.CommonAssets.addNonImageFiles(commonNonImgs);
-  }
-  if (docsToAdd.length && ctx.sc) {
-    if (window.CCF && CCF.dnd && typeof CCF.dnd.upsertScenarioDocs === 'function') {
-      CCF.dnd.upsertScenarioDocs(ctx.sc, docsToAdd);
-    } else if (window.CCF && CCF.assets && typeof CCF.assets.addDocsToScenario === 'function') {
-      CCF.assets.addDocsToScenario(ctx.sc, docsToAdd);
+  const runDropBody = async () => {
+    if (commonNonImgs.length && window.CommonAssets && typeof window.CommonAssets.addNonImageFiles === 'function') {
+      added += await window.CommonAssets.addNonImageFiles(commonNonImgs);
     }
-  }
-  if (refsToAdd.length && ctx.sc && window.CCF && CCF.withProject && M) {
-    CCF.withProject(String(ctx.sc.id), proj => M.addRefs(proj, refsToAdd));
-  }
-  if (browserOtherFiles.length && ctx.sc && window.CCF && CCF.assets && typeof CCF.assets.addBrowserFiles === 'function') {
-    const byCat = new Map();
-    browserOtherFiles.forEach(({ file, cat }) => {
-      const k = cat || '';
-      if (!byCat.has(k)) byCat.set(k, []);
-      byCat.get(k).push(file);
-    });
-    for (const [cat, list] of byCat) {
-      added += await CCF.assets.addBrowserFiles(String(ctx.sc.id), list, cat);
+    if (docsToAdd.length && ctx.sc) {
+      if (window.CCF && CCF.dnd && typeof CCF.dnd.upsertScenarioDocs === 'function') {
+        CCF.dnd.upsertScenarioDocs(ctx.sc, docsToAdd);
+      } else if (window.CCF && CCF.assets && typeof CCF.assets.addDocsToScenario === 'function') {
+        CCF.assets.addDocsToScenario(ctx.sc, docsToAdd);
+      }
     }
+    if (refsToAdd.length && ctx.sc && window.CCF && CCF.withProject && M) {
+      CCF.withProject(String(ctx.sc.id), proj => M.addRefs(proj, refsToAdd));
+    }
+    if (browserOtherFiles.length && ctx.sc && window.CCF && CCF.assets && typeof CCF.assets.addBrowserFiles === 'function') {
+      const byCat = new Map();
+      browserOtherFiles.forEach(({ file, cat }) => {
+        const k = cat || '';
+        if (!byCat.has(k)) byCat.set(k, []);
+        byCat.get(k).push(file);
+      });
+      for (const [cat, list] of byCat) {
+        added += await CCF.assets.addBrowserFiles(String(ctx.sc.id), list, cat);
+      }
+    }
+    if (ctx.sc && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(ctx.sc.id);
+    saveState();
+    try { if (window.CommonAssets && window.CommonAssets.invalidate) window.CommonAssets.invalidate(); } catch (_) { }
+    ctx.save();
+  };
+  if (typeof window.runInSaveBatch === 'function') {
+    await window.runInSaveBatch(runDropBody);
+  } else {
+    await runDropBody();
   }
-  saveState();
-  try { if (window.CommonAssets && window.CommonAssets.invalidate) window.CommonAssets.invalidate(); } catch (_) { }
-  ctx.save();
   renderGalleryAll();
   toast(added ? `✅ ${added}件の素材を${ctx.label}に追加しました${skipped ? `（対象外 ${skipped}件）` : ''}` : '画像・音声・ZIP等の対応ファイルをドロップしてください');
 }
@@ -1281,6 +1609,9 @@ async function galleryDrop(scope, dropPayload, dropCat) {
 async function docsDrop(files) {
   const sc = appState.scenarios.find(s => s.id === currentScenarioId);
   if (!sc || !IS_ELECTRON) return toast(IS_ELECTRON ? '先にシナリオをDBに保存してください' : '資料登録はデスクトップ版で使えます');
+  if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+    await window.ensureScenarioHydrated(sc.id);
+  }
   sc.docs = sc.docs || [];
   const dir = path.join(DATA_ROOT, 'scenarios', String(sc.id).replace(/[^\w-]/g, '_'));
   try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { logSoft('docsDrop', e); return toast('❌ 保存フォルダを作成できませんでした'); }
@@ -1292,7 +1623,12 @@ async function docsDrop(files) {
     for (let k = 1; fs.existsSync(path.join(dir, name)); k++) name = `${base}_${k}${ext}`;
     try { fs.copyFileSync(p, path.join(dir, name)); sc.docs.push({ id: galId(), name: galStripAssetExt(name), origName: path.basename(p), rel: 'scenarios/' + String(sc.id).replace(/[^\w-]/g, '_') + '/' + name, mtime: st.mtimeMs || Date.now() }); n++; } catch (e) { logSoft('docsDrop', e); toast('❌ コピーできませんでした：' + f.name); }
   }
-  if (n) { saveState(); toast('✅ ' + n + '件の資料を保存しました'); } renderGalleryAll();
+  if (n) {
+    if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+    saveState();
+    toast('✅ ' + n + '件の資料を保存しました');
+  }
+  renderGalleryAll();
 }
 
 function pickGalleryImage(opts) {
@@ -1307,53 +1643,107 @@ function pickGalleryImage(opts) {
       if (!Array.isArray(sc.images)) sc.images = [];
       return { sc, cats: sc.imageCategories, items: sc.images };
     };
-    const hasSc = !!getScCtx();
-    let scope = hasSc ? 'scenario' : 'common', cat = GAL_ALL, pickObs = null, pickState = null;
+    const initCtx = getScCtx();
+    const hasSc = !!initCtx;
+    let scope = hasSc ? 'scenario' : 'common', cat = GAL_ALL, pickVg = null;
     ov.className = 'app-dialog-overlay'; ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true');
-    const stopObs = () => { if (pickObs) { try { pickObs.disconnect(); } catch (_) { } pickObs = null; } };
-    const done = v => { stopObs(); document.removeEventListener('keydown', onK, true); ov.remove(); res(v); };
+    const stopPickVg = () => { if (pickVg) { try { pickVg.destroy(); } catch (_) { } pickVg = null; } };
+    const onScanUpdated = ev => {
+      if (!ov.isConnected || scope !== 'scenario') return;
+      const keys = ev && ev.detail && Array.isArray(ev.detail.keys) ? ev.detail.keys : [];
+      const curCtx = getScCtx();
+      const curSid = curCtx && curCtx.sc ? String(curCtx.sc.id) : targetSid;
+      if (!keys.length || (curSid && keys.includes(curSid))) draw();
+    };
+    const done = v => {
+      stopPickVg();
+      document.removeEventListener('keydown', onK, true);
+      window.removeEventListener('ccf-local-scan-updated', onScanUpdated);
+      ov.remove();
+      res(v);
+    };
     const onK = e => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(null); } };
     document.addEventListener('keydown', onK, true);
-    const cardPickHtml = a => {
-      const src = a.dataUrl || ((a.path && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(a.path)) ? (WebBridge.peekAssetUrl(a.path) || '') : galFileUrl(a.path));
-      return `<div class="gal-item" data-gid="${escapeHTML(a.uid)}"><img ${a.dataUrl ? imgAttr(a.dataUrl) : `src="${escapeHTML(src)}"`} alt="" loading="lazy" decoding="async"><div class="gal-name">${escapeHTML(a.name)}</div></div>`;
-    };
-    const appendPickMore = () => {
-      if (!pickState || pickState.offset >= pickState.list.length) return;
-      const moreWrap = ov.querySelector('[data-gal-pickmorewrap]');
-      if (!moreWrap) return;
-      const chunk = pickState.list.slice(pickState.offset, pickState.offset + GAL_PAGE_SIZE);
-      moreWrap.insertAdjacentHTML('beforebegin', chunk.map(cardPickHtml).join(''));
-      pickState.offset += chunk.length;
-      const rem = pickState.list.length - pickState.offset;
-      if (rem <= 0) { stopObs(); moreWrap.remove(); pickState = null; }
-      else { const b = moreWrap.querySelector('[data-gal-pickmore]'); if (b) b.textContent = `さらに${GAL_PAGE_SIZE}件を表示（残り${rem}件）`; }
-    };
+    window.addEventListener('ccf-local-scan-updated', onScanUpdated);
+    if (typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && initCtx && initCtx.sc && window.CCF && CCF.assets && typeof CCF.assets.getScenarioLocalFileMapAsync === 'function') {
+      void CCF.assets.getScenarioLocalFileMapAsync(String(initCtx.sc.id), initCtx.sc);
+    }
+    const cardPickHtml = a => `<div class="gal-item" data-gid="${escapeHTML(a.uid)}" title="${escapeHTML(a.name || '')}">${galImgTagHtml(a, { extra: `alt="${escapeHTML(a.name || '')}" loading="lazy" decoding="async" draggable="false"` })}<div class="gal-name">${escapeHTML(a.name)}</div></div>`;
     const draw = () => {
-      stopObs();
+      stopPickVg();
       const ctx = scope === 'scenario' ? getScCtx() : galCtx('common'), all = ctx ? galUnifiedItems(scope, ctx).filter(it => it.type === 'image' && !it.missing) : [];
       const catsRaw = ctx ? [...new Set([...(ctx.cats || []), ...all.map(x => galItemCat(x))].map(galNormCat).filter(Boolean))] : [];
       const tree = galBuildFolderTree(catsRaw), cats = tree.flat;
       if (cat !== GAL_ALL && cat !== GAL_NONE && !tree.nodes.has(cat)) cat = GAL_ALL;
       const list = all.filter(a => cat === GAL_ALL ? true : cat === GAL_NONE ? !galItemCat(a) : galInFolder(galItemCat(a), cat, true));
-      const initCnt = Math.min(GAL_PAGE_SIZE, list.length), rem = list.length - initCnt;
-      const moreHtml = rem > 0 ? `<div class="gal-more-wrap" data-gal-pickmorewrap="1"><button type="button" class="btn-sort" data-gal-pickmore="1">さらに${GAL_PAGE_SIZE}件を表示（残り${rem}件）</button></div>` : '';
-      pickState = rem > 0 ? { list, offset: initCnt } : null;
       ov.innerHTML = `<div class="app-dialog gal-picker"><div class="app-dialog-title">🖼️ ギャラリーから画像を選ぶ</div>
         <div class="gal-tabs"><button type="button" class="gal-tab${scope === 'common' ? ' on' : ''}" data-gs="common">共通ギャラリー（マイライブラリ含む）</button>${hasSc ? `<button type="button" class="gal-tab${scope === 'scenario' ? ' on' : ''}" data-gs="scenario">シナリオ登録素材</button>` : ''}</div>
         <div class="gal-cats"><div class="gal-cat${cat === GAL_ALL ? ' on' : ''}" data-gcat="${GAL_ALL}">すべて</div><div class="gal-cat${cat === GAL_NONE ? ' on' : ''}" data-gcat="${GAL_NONE}">（未分類）</div>${cats.map(c => `<div class="gal-cat${c === cat ? ' on' : ''}" data-gcat="${escapeHTML(c)}">${escapeHTML(galDepthOf(c) ? galFolderIndentLabel(c) : c)}</div>`).join('')}</div>
-        <div class="gal-picker-body gal-drop"><div class="gal-grid">${list.slice(0, initCnt).map(cardPickHtml).join('') + moreHtml || '<div class="gal-empty">画像がありません</div>'}</div></div>
+        <div class="gal-picker-body gal-drop"><div class="gal-grid"></div></div>
         <div class="app-dialog-actions"><button type="button" class="app-dialog-btn" data-gx="1">閉じる</button></div></div>`;
       const bodyEl = ov.querySelector('.gal-picker-body');
-      const moreWrap = ov.querySelector('[data-gal-pickmorewrap]');
-      if (bodyEl && moreWrap && typeof IntersectionObserver === 'function') {
-        pickObs = new IntersectionObserver(entries => { if (entries.some(en => en.isIntersecting)) appendPickMore(); }, { root: bodyEl, rootMargin: '160px' });
-        pickObs.observe(moreWrap);
+      const gridEl = ov.querySelector('.gal-grid');
+      if (gridEl && typeof window.TakuVirtualGrid === 'function') {
+        pickVg = new window.TakuVirtualGrid({
+          scrollContainer: bodyEl || window,
+          host: gridEl,
+          items: [],
+          mode: 'grid',
+          minColWidth: 120,
+          rowHeight: 126,
+          gap: 10,
+          overscanRows: 2,
+          fixedRowHeight: true,
+          emptyHtml: '<div class="gal-empty">画像がありません</div>',
+          renderItem: cardPickHtml,
+          onBeforeRangeChange: info => {
+            if (!pickVg) return;
+            const keepPaths = new Set();
+            const slice = pickVg.items.slice(info.startIndex, info.endIndex);
+            for (const it of slice) {
+              if (it && it.path && !galIsVirtualPath(it.path)) keepPaths.add(it.path);
+            }
+            galCancelLocalThumbsOutside(keepPaths);
+          },
+          onAfterRender: () => {
+            gridEl.querySelectorAll('img[data-thumb-path]').forEach(img => {
+              if (img.complete && img.naturalWidth) galScheduleLocalThumb(img);
+            });
+            void galFillAsyncAssetsIn(gridEl);
+          }
+        });
+        pickVg.setItems(list, { resetScroll: true });
+      } else if (gridEl) {
+        gridEl.innerHTML = list.map(cardPickHtml).join('') || '<div class="gal-empty">画像がありません</div>';
+        void galFillAsyncAssetsIn(gridEl);
       }
+    };
+    const blobToDataUrl = blob => new Promise(r => {
+      const fr = new FileReader();
+      fr.onload = () => r(String(fr.result || ''));
+      fr.onerror = () => r('');
+      fr.readAsDataURL(blob);
+    });
+    const readCloudAssetAsDataUrl = async (cloudRef, fallbackName) => {
+      if (!cloudRef || !window.CloudSync || typeof CloudSync.readCloudAssetBytes !== 'function') return '';
+      try {
+        const u8 = await CloudSync.readCloudAssetBytes(cloudRef, { download: true });
+        if (!u8 || !u8.length) return '';
+        const parsed = CloudSync.parseCloudAssetRef ? CloudSync.parseCloudAssetRef(cloudRef) : null;
+        const nm = (parsed && parsed.name) || fallbackName || '';
+        const mime = (window.WebBridge && WebBridge.mimeFromName && nm) ? WebBridge.mimeFromName(nm) : 'image/webp';
+        return await blobToDataUrl(new Blob([u8], { type: mime || 'image/webp' }));
+      } catch (_) { return ''; }
+    };
+    const readIdbAssetAsDataUrl = async ref => {
+      if (!ref || !(window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(ref) && WebBridge.readAssetBlob)) return '';
+      try {
+        const blob = await WebBridge.readAssetBlob(ref);
+        return blob ? await blobToDataUrl(blob) : '';
+      } catch (_) { return ''; }
     };
     ov.addEventListener('click', async e => {
       if (e.target === ov || e.target.closest('[data-gx]')) return done(null);
-      if (e.target.closest('[data-gal-pickmore]')) { appendPickMore(); return; }
       const s = e.target.closest('[data-gs]'); if (s) { scope = s.dataset.gs; cat = GAL_ALL; draw(); return; }
       const c = e.target.closest('[data-gcat]'); if (c) { cat = c.dataset.gcat; draw(); return; }
       const it = e.target.closest('.gal-item');
@@ -1361,17 +1751,69 @@ function pickGalleryImage(opts) {
         const ctx = scope === 'scenario' ? getScCtx() : galCtx('common'), all = ctx ? galUnifiedItems(scope, ctx) : [];
         const a = all.find(x => x.uid === it.dataset.gid);
         if (!a) return;
-        if (a.dataUrl) return done(a.dataUrl);
-        if (a.path && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(a.path) && WebBridge.readAssetBlob) {
-          try {
-            const blob = await WebBridge.readAssetBlob(a.path);
-            if (blob) {
-              const du = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(String(fr.result || '')); fr.onerror = () => r(''); fr.readAsDataURL(blob); });
-              if (du) return done(du);
+        const cloudRef = galCloudRefOf(a);
+        const hasRealLocal = galItemHasLocalRealPath(a);
+        if (a.dataUrl) {
+          const du = String(a.dataUrl);
+          if (du.startsWith('@img:')) {
+            const hash = du.slice(5);
+            let hasHash = !!(window.hasLocalImageHash && window.hasLocalImageHash(hash));
+            if (!hasHash && window.hasLocalImageHashAsync) {
+              try { hasHash = !!(await window.hasLocalImageHashAsync(hash)); } catch (_) { hasHash = false; }
             }
-          } catch (_) { }
+            if (!hasHash && typeof window.ensureLocalImageByHash === 'function') {
+              try { hasHash = !!(await window.ensureLocalImageByHash(hash)); } catch (_) { hasHash = false; }
+            }
+            if (hasHash) return done(du);
+            if (hasRealLocal) {
+              try { const localDu = await dataUrlFromPath(a.path, a.name); if (localDu) return done(localDu); } catch (_) {}
+            }
+            if (cloudRef) {
+              const cloudDu = await readCloudAssetAsDataUrl(cloudRef, a.origName || a.name);
+              if (cloudDu) return done(cloudDu);
+            }
+            if (a.path && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(a.path)) {
+              const idbDu = await readIdbAssetAsDataUrl(a.path);
+              if (idbDu) return done(idbDu);
+            }
+            if (typeof toast === 'function') toast('⚠️ 画像データを取得できませんでした');
+            return;
+          }
+          return done(du);
         }
-        if (a.path) { try { return done(await dataUrlFromPath(a.path, a.name)); } catch (_) { return done(galFileUrl(a.path)); } }
+        if (a.path && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(a.path)) {
+          const idbDu = await readIdbAssetAsDataUrl(a.path);
+          if (idbDu) return done(idbDu);
+          if (cloudRef) {
+            const cloudDu = await readCloudAssetAsDataUrl(cloudRef, a.origName || a.name);
+            if (cloudDu) return done(cloudDu);
+          }
+          if (typeof toast === 'function') toast('⚠️ 画像データを取得できませんでした');
+          return;
+        }
+        if (cloudRef && (!a.path || galIsVirtualPath(a.path))) {
+          const cloudDu = await readCloudAssetAsDataUrl(cloudRef, a.origName || a.name);
+          if (cloudDu) return done(cloudDu);
+          if (typeof toast === 'function') toast('⚠️ クラウドから画像を取得できませんでした');
+          return;
+        }
+        if (a.path && !galIsVirtualPath(a.path)) {
+          try {
+            const localDu = await dataUrlFromPath(a.path, a.name);
+            if (localDu) return done(localDu);
+          } catch (_) {
+            if (cloudRef) {
+              const cloudDu = await readCloudAssetAsDataUrl(cloudRef, a.origName || a.name);
+              if (cloudDu) return done(cloudDu);
+            }
+            const fu = galFileUrl(a.path);
+            if (fu && (!window.CCF || !CCF.assets || !CCF.assets.pathExistsCached || CCF.assets.pathExistsCached(a.path, { defaultVal: false }))) {
+              return done(fu);
+            }
+            if (typeof toast === 'function') toast('⚠️ 画像ファイルを読み込めませんでした');
+            return;
+          }
+        }
       }
     });
     document.body.appendChild(ov); draw();
@@ -1874,7 +2316,6 @@ function galAskText(title, def) {
     const g = e.target.closest('[data-gal]');
     if (g && g.dataset.gal !== 'chk-img' && g.dataset.gal !== 'incsub') {
       const k = g.dataset.gal, scope = g.dataset.gscope || (g.closest('[data-gscope]') && g.closest('[data-gscope]').dataset.gscope) || 'common';
-      if (k === 'load-more') { galAppendMore(scope); return; }
       if (k === 'pick-root') { if (window.CCF && CCF.library) await CCF.library.pick(); return; }
       if (k === 'unwatch-root') { if (window.CCF && CCF.library && CCF.library.unwatchRoot) await CCF.library.unwatchRoot(); return; }
       if (k === 'sync-lib') { if (window.CommonAssets) await window.CommonAssets.sync(true); return; }
@@ -1929,8 +2370,8 @@ function galAskText(title, def) {
         g.classList.toggle('on', nextOpen);
         return;
       }
-      if (k === 'toggletag' || k === 'picktag') { e.stopPropagation(); galToggleTag(scope, g.dataset.tagv || ''); renderGalleryAll(); return; }
-      if (k === 'cleartags') { galFilter[scope].tags = []; renderGalleryAll(); return; }
+      if (k === 'toggletag' || k === 'picktag') { e.stopPropagation(); galToggleTag(scope, g.dataset.tagv || ''); renderGalleryGridOnly(scope); return; }
+      if (k === 'cleartags') { galFilter[scope].tags = []; renderGalleryGridOnly(scope); return; }
       if (k === 'clear-filt') { galFilter[scope] = { q: '', tags: [], sort: galFilter[scope].sort, type: '', usedScn: '' }; renderGalleryAll(); return; }
       if (k === 'save-order') { galSaveCurrentSort(scope); return; }
       if (k === 'mv-first' || k === 'mv-prev' || k === 'mv-next' || k === 'mv-last') {
@@ -2134,28 +2575,45 @@ function galAskText(title, def) {
     const sid = targetScenarioId || currentScenarioId;
     const sc = appState.scenarios.find(s => String(s.id) === String(sid));
     if (!sc) return toast('先にシナリオをDBに保存してください');
+    if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+      await window.ensureScenarioHydrated(sc.id);
+    }
     sc.imageCategories = sanitizeCats(sc.imageCategories, DEFAULT_SCENARIO_CATS);
     sc.images = sc.images || [];
     const all = galUnifiedItems('common', galCtx('common'));
     const arr = Array.isArray(idsOrUids) ? idsOrUids : [idsOrUids];
-    galChkPt('共通素材をシナリオへコピー');
-    const paths = [];
     let n = 0;
-    for (const id of arr) {
-      const a = all.find(x => x.uid === id || x.rawId === id); if (!a) continue;
-      const dest = cat !== undefined ? galNormCat(cat) : galNormCat(a.category);
-      if (a.srcType === 'cimg' && a.dataUrl) {
-        sc.images.push({ id: galId(), name: a.name, origName: a.origName || a.name, dataUrl: a.dataUrl, category: dest, tags: a.customTags || [], mtime: a.mtime || 0, addedAt: Date.now() });
-        n++;
-      } else if (a.path) {
-        paths.push({ path: a.path, cat: dest });
+    const execCopy = async () => {
+      const paths = [];
+      for (const id of arr) {
+        const a = all.find(x => x.uid === id || x.rawId === id); if (!a) continue;
+        const dest = cat !== undefined ? galNormCat(cat) : galNormCat(a.category);
+        if (a.srcType === 'cimg' && a.dataUrl) {
+          sc.images.push({ id: galId(), name: a.name, origName: a.origName || a.name, dataUrl: a.dataUrl, category: dest, tags: a.customTags || [], mtime: a.mtime || 0, addedAt: Date.now() });
+          n++;
+        } else if (a.path) {
+          paths.push({ path: a.path, cat: dest });
+        }
       }
-    }
-    if (paths.length && window.CCF && CCF.assets) {
-      paths.forEach(p => { n += CCF.assets.addPaths(String(sc.id), [p.path], p.cat); });
+      if (paths.length && window.CCF && CCF.assets) {
+        paths.forEach(p => { n += CCF.assets.addPaths(String(sc.id), [p.path], p.cat); });
+      }
+      if (n) {
+        if (typeof window.computeScenarioUsedAssetIds === 'function') sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+        if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+        if (window.CCF && CCF.assets && typeof CCF.assets.invalidateUsage === 'function') CCF.assets.invalidateUsage();
+        saveState();
+        arr.forEach(id => galChk.img.delete(id));
+      }
+    };
+    const runBatch = () => (typeof window.runInSaveBatch === 'function') ? window.runInSaveBatch(execCopy) : execCopy();
+    if (window.AppHistory && typeof window.AppHistory.runTransaction === 'function') {
+      await window.AppHistory.runTransaction('共通素材をシナリオへコピー', runBatch, { scenarioId: sc.id });
+    } else {
+      galChkPt('共通素材をシナリオへコピー');
+      await runBatch();
     }
     if (n) {
-      saveState(); arr.forEach(id => galChk.img.delete(id));
       renderGalleryAll(); try { if (window.CCF && CCF.library) CCF.library.render(); if (CCF.assets && CCF.assets.refreshModal) CCF.assets.refreshModal(); } catch (_) { }
       toast(`✅ ${n}件をシナリオ「${sc.title || '無題'}」へ登録しました`);
     }
@@ -2505,11 +2963,14 @@ function openGalleryDetailModal(opts) {
     }
     drawModal();
   };
-  const applyLinkToScenario = () => {
+  const applyLinkToScenario = async () => {
     const it = curItem(); if (!it) return;
     const scList = (typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios : [];
     const sc = scList.find(s => String(s.id) === String(selTargetScId));
     if (!sc) return toast('結び付けるシナリオを選択してください');
+    if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+      await window.ensureScenarioHydrated(sc.id);
+    }
     let destCat = '';
     if (selTargetCat === '__auto__') {
       if (it.type === 'audio') destCat = 'BGM';
@@ -2521,7 +2982,11 @@ function openGalleryDetailModal(opts) {
     sc.imageCategories = sanitizeCats(sc.imageCategories, DEFAULT_SCENARIO_CATS);
     if (destCat && !sc.imageCategories.includes(destCat)) sc.imageCategories.push(destCat);
     sc.images = sc.images || [];
-    galChkPt('素材をシナリオへ結び付け');
+    if (window.AppHistory && typeof window.AppHistory.checkpoint === 'function') {
+      window.AppHistory.checkpoint('素材をシナリオへ結び付け', { scenarioId: sc.id });
+    } else {
+      galChkPt('素材をシナリオへ結び付け');
+    }
     let registered = false;
     if (it.dataUrl) {
       const dup = sc.images.find(x => (x.origName || x.name || '') === (it.origName || it.name) && x.dataUrl === it.dataUrl);
@@ -2552,9 +3017,17 @@ function openGalleryDetailModal(opts) {
       registered = true;
     }
     if (!registered) return toast('❌ この素材はコピーできませんでした');
-    try { if (window.CCF && CCF.assets && CCF.assets.invalidateUnified) CCF.assets.invalidateUnified(String(sc.id), false); } catch (_) { }
+    if (typeof window.computeScenarioUsedAssetIds === 'function') sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+    if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+    try {
+      if (window.CCF && CCF.assets) {
+        if (CCF.assets.invalidateUnified) CCF.assets.invalidateUnified(String(sc.id), false);
+        if (CCF.assets.invalidateUsage) CCF.assets.invalidateUsage();
+      }
+    } catch (_) { }
     notifyAfterEdit();
     toast(`✅ シナリオ「${sc.title || '無題'}」へ追加しました`);
+    drawModal();
   };
   const applyDelete = async () => {
     const it = curItem(); if (!it) return;
@@ -2653,9 +3126,9 @@ function openGalleryDetailModal(opts) {
     let previewHtml = '';
     if (it.missing) {
       previewHtml = `<div class="gal-detail-empty"><div class="gal-detail-bigico">⚠️</div><div>ファイルが見つかりません</div><small>${escapeHTML(it.path || it.name)}</small></div>`;
-    } else if (it.type === 'image' && (src || needWebBridge)) {
+    } else if (it.type === 'image' && (src || needWebBridge || galCloudRefOf(it) || galItemHasLocalRealPath(it))) {
       previewHtml = `<div class="gal-detail-stage" data-gd-stage="1">
-        <img class="gal-detail-img" ${it.dataUrl ? imgAttr(it.dataUrl) : `src="${escapeHTML(src)}"`} alt="${escapeHTML(it.name)}" draggable="false">
+        ${galImgTagHtml(it, { fullRes: true, cls: 'gal-detail-img', extra: `alt="${escapeHTML(it.name)}" draggable="false"` })}
         <div class="gal-detail-zoombar">
           <button type="button" class="btn-sort" data-gd="zoom-out" title="縮小">－</button>
           <span data-gd-zoom="1">${Math.round(zoom * 100)}%</span>
@@ -2818,6 +3291,7 @@ function openGalleryDetailModal(opts) {
         if (m) m.src = u;
       }).catch(() => { });
     }
+    void galFillAsyncAssetsIn(modal);
     updateImageTransform();
   }
 
@@ -3003,4 +3477,10 @@ if (typeof hookAfter === 'function') {
   if (typeof globalThis.switchTab === 'function') hookAfter('switchTab', flushGalleryOnTabSwitch);
   ['loadScenarioFromDB', 'saveCurrentToDB', 'autoSyncToDBOnPost', 'resetForm', 'resetInputs', 'deleteScenarioDB'].forEach(n => { if (typeof globalThis[n] === 'function') hookAfter(n, renderGalleryScenarioOnly); });
 }
+window.addEventListener('ccf-local-scan-updated', e => {
+  const keys = e && e.detail && Array.isArray(e.detail.keys) ? e.detail.keys : [];
+  if (typeof currentScenarioId !== 'undefined' && currentScenarioId && (!keys.length || keys.includes(String(currentScenarioId)))) {
+    renderGalleryScenarioOnly();
+  }
+});
 renderGalleryAll();

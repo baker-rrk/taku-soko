@@ -2,9 +2,75 @@
 (function () {
   'use strict';
   const CCF = window.CCF, { $, esc, say, S } = CCF, M = window.CCFModel;
+  const getIpc = () => (IS_ELECTRON && CCF.electron && CCF.electron.ipcRenderer) ? CCF.electron.ipcRenderer : null;
+  const SCAN_EXTS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.mp4', '.webm', '.mov', '.m4v', '.ogv', '.mp3', '.wav', '.ogg', '.m4a', '.flac', '.aac', '.pdf', '.html', '.htm', '.docx', '.doc', '.zip'];
+
+  // Electron環境ではローカルファイルのSHA-256計算をメインプロセスストリームIPC（taku:hash-file-sha256）へ移管する
+  (function patchImageShaForElectronIpc() {
+    if (!IS_ELECTRON || typeof window === 'undefined' || !window.ImageSha || window.ImageSha.__takuIpcPatched) return;
+    const ipc = getIpc();
+    if (!ipc) return;
+    const origOfSource = window.ImageSha.ofSource;
+    const origOfItem = window.ImageSha.ofItem;
+    const itemCache = new WeakMap();
+    const fileShaCache = new Map(); // path|mtime -> sha
+    const isVirtualUrl = u => /^(?:data:|blob:|@img:|https?:|cloud-asset:|idb-asset:|zipview:|doc-text:|missing-doc:)/i.test(u);
+    const toLocalPath = u => {
+      const s = String(u || '').trim();
+      if (!s || isVirtualUrl(s)) return '';
+      if (/^file:\/\//i.test(s)) {
+        try { return require('url').fileURLToPath(s); } catch (_) { return ''; }
+      }
+      return s;
+    };
+    async function hashLocalPathIpc(fp, knownMtime) {
+      if (!fp) return '';
+      let mt = Number(knownMtime || 0);
+      if (!mt && typeof fs !== 'undefined' && fs && fs.promises && fs.promises.stat) {
+        try { mt = (await fs.promises.stat(fp)).mtimeMs || 0; } catch (_) { mt = 0; }
+      }
+      const ck = fp + '|' + mt;
+      if (fileShaCache.has(ck)) return fileShaCache.get(ck);
+      let sha = '';
+      try {
+        sha = String(await ipc.invoke('taku:hash-file-sha256', fp) || '').trim().toLowerCase();
+      } catch (_) { sha = ''; }
+      if (sha) {
+        fileShaCache.set(ck, sha);
+        if (fileShaCache.size > 1000) fileShaCache.delete(fileShaCache.keys().next().value);
+      }
+      return sha;
+    }
+    window.ImageSha.ofFilePath = (fp, mtime) => hashLocalPathIpc(toLocalPath(fp) || String(fp || ''), mtime);
+    window.ImageSha.ofSource = async (src) => {
+      const lp = toLocalPath(src);
+      if (lp) {
+        const sha = await hashLocalPathIpc(lp, 0);
+        if (sha) return sha;
+      }
+      return origOfSource ? origOfSource(src) : '';
+    };
+    window.ImageSha.ofItem = async (item) => {
+      if (!item) return '';
+      if (!item.dataUrl && item.path) {
+        const lp = toLocalPath(item.path);
+        if (lp) {
+          const hit = itemCache.get(item);
+          if (hit && hit.src === lp) return hit.sha;
+          const sha = await hashLocalPathIpc(lp, item.mtime || 0);
+          if (sha) {
+            itemCache.set(item, { src: lp, sha });
+            return sha;
+          }
+        }
+      }
+      return origOfItem ? origOfItem(item) : '';
+    };
+    window.ImageSha.__takuIpcPatched = true;
+  })();
   const KINDS = { img: /\.(png|jpe?g|gif|webp|bmp|svg)$/i, video: /\.(mp4|webm|mov|m4v|ogv)$/i, audio: /\.(mp3|wav|ogg|m4a|flac|aac)$/i, pdf: /\.(pdf|txt|html?|md|docx?)$/i, zip: /\.zip$/i, json: /\.json$/i };
   const nameIcon = n => KINDS.img.test(n) ? '🖼️' : KINDS.video.test(n) ? '🎬' : KINDS.audio.test(n) ? '🎵' : KINDS.pdf.test(n) ? '📄' : KINDS.zip.test(n) ? '📦' : KINDS.json.test(n) ? '🗂️' : '📎';
-  const MAX_ENTRIES = 3000, MAX_SCAN = 6000, PAGE_SIZE = 40, NONE = '__none__';
+  const MAX_ENTRIES = 3000, MAX_SCAN = 6000, NONE = '__none__';
   const META_KEY = 'ccf_common_meta_v1';
   const CUTIN_PKG_KEY = 'ccf_cutin_packages_v1';
   const ASSETS_VIEW_KEY = 'ccf_assets_view_mode_v1';
@@ -23,7 +89,8 @@
   const loadAssetsViewMode = () => { try { return localStorage.getItem(ASSETS_VIEW_KEY) === 'list' ? 'list' : 'folder'; } catch (_) { return 'folder'; } };
   const Lib = { root: '', scnWatch: '', open: new Set(), cache: new Map(), selected: '', loading: new Set(), sel: new Set(), refOpen: new Set(), source: 'scenario', viewMode: loadAssetsViewMode(), typeFilter: '', refFolder: '*', q: '', tag: '', tagInput: '', scn: '', scan: null, webRefs: [], rootExists: false, tagsDone: false, commonCache: null, commonSig: '' };
   const A = () => CCF.assets;
-  let audio = null, audioKey = '', watcher = null, scnWatcher = null, libWatchTimer = null, scnWatchTimer = null, metaVer = 0, tagGen = 0, listObs = null, listPager = null;
+  let audio = null, audioKey = '', watcher = null, scnWatcher = null, libWatchTimer = null, scnWatchTimer = null, metaVer = 0, tagGen = 0, assetsVGrid = null;
+  const folderVGrids = [];
   let isSyncingLib = false, isSyncingScn = false, ignoreWatchUntil = 0;
   const markSelfSave = (ms = 2000) => { const until = Date.now() + ms; if (until > ignoreWatchUntil) ignoreWatchUntil = until; };
   const isCloudSyncBusy = () => !!(window.CloudSync && typeof window.CloudSync.isSyncing === 'function' && window.CloudSync.isSyncing());
@@ -44,7 +111,6 @@
     : (M.isOldFolderName(n) || /(?:旧版|旧ver|旧バージョン|旧データ|旧ファイル|初期版|過去版|修正前|改訂前|差替前|差し替え前|更新前|エラッタ前|バックアップ|[（(\[【_\-\s](?:旧|old|backup|bak|archive|obsolete)[）)\]】_\-\s.]|^old[_\-\s]|^backup[_\-\s])/i.test(String(n || '').normalize('NFKC')));
   const filterLatestLib = arr => (CCF.dnd && typeof CCF.dnd.filterLatestVersionEntries === 'function') ? CCF.dnd.filterLatestVersionEntries(arr) : arr;
   const shouldIgnoreWatchPath = fn => !!(fn && (isOldVersionLib(baseOfPath(fn)) || M.isOldFolderName(fn) || /(?:^|[\\/])(?:_TRPG_Data|node_modules|\.git|__MACOSX)(?:[\\/]|$)/i.test(fn) || /(?:autosave_|\.(?:tmp|part|crdownload)$)/i.test(fn)));
-  const folderPagers = new Map();
   const fileUrl = p => {
     if (!p) return '';
     if (window.WebBridge && WebBridge.isAssetRef(p)) return WebBridge.peekAssetUrl(p) || '';
@@ -593,8 +659,28 @@
   };
 
   // ================= フォルダツリー＆監視（旧版フォルダ除外） =================
+  const readDirPending = new Set();
   function readDir(dir) {
     if (Lib.cache.has(dir)) return Lib.cache.get(dir);
+    const ipc = getIpc();
+    if (ipc) {
+      if (!readDirPending.has(dir)) {
+        readDirPending.add(dir);
+        ipc.invoke('taku:scan-dir-async', { rootPath: dir, maxDepth: 0, includeMeta: false, includeDirs: true }).then(items => {
+          const list = (Array.isArray(items) ? items : [])
+            .filter(d => d && d.name && !d.name.startsWith('.') && d.name !== 'desktop.ini' && d.name !== 'Thumbs.db' && d.name !== 'node_modules' && d.name !== '_TRPG_Data' && d.name !== '__MACOSX' && !isOldVersionLib(d.name))
+            .slice(0, MAX_ENTRIES)
+            .map(d => ({ name: d.name, full: d.path, isDir: !!d.isDir }));
+          list.sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name, 'ja', { numeric: true }));
+          Lib.cache.set(dir, list);
+          if (CCF.S && CCF.S.view === 'assets') render();
+        }).catch(e => {
+          Lib.cache.set(dir, [{ name: '（読み込めません：' + ((e && (e.code || e.message)) || 'error') + '）', full: '', isDir: false, err: true }]);
+          if (CCF.S && CCF.S.view === 'assets') render();
+        }).finally(() => { readDirPending.delete(dir); });
+      }
+      return [{ name: '読み込み中…', full: '', isDir: false, err: true }];
+    }
     let list = [];
     try {
       list = fs.readdirSync(dir, { withFileTypes: true }).filter(d => !d.name.startsWith('.') && d.name !== 'desktop.ini' && d.name !== 'Thumbs.db' && d.name !== 'node_modules' && d.name !== '_TRPG_Data' && d.name !== '__MACOSX' && !isOldVersionLib(d.name)).slice(0, MAX_ENTRIES).map(d => {
@@ -640,44 +726,90 @@
   const filtering = () => !!(Lib.q.trim() || Lib.tag || Lib.scn);
   function scanFiles() {
     if (Lib.scan) return Lib.scan;
-    const files = []; let n = 0;
-    Lib.rootExists = !!(Lib.root && fs.existsSync(Lib.root));
-    if (!Lib.rootExists) return (Lib.scan = files);
-    const rootNorm = path.basename(Lib.root);
-    (function walk(dir, d) {
-      if (d > 8 || n > MAX_SCAN) return; let es; try { es = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { if (typeof logSoft === 'function') logSoft('scanFilesDir', e); return; }
-      const rawList = [];
-      for (const e of es) {
-        if (e.name.startsWith('.') || e.name === 'node_modules' || e.name === '_TRPG_Data' || e.name === '__MACOSX' || isOldVersionLib(e.name)) continue;
-        const isDir = e.isDirectory();
-        if (!isDir && (/\.(txt|md)$/i.test(e.name) || !(KINDS.audio.test(e.name) || KINDS.img.test(e.name) || KINDS.video.test(e.name) || KINDS.pdf.test(e.name) || KINDS.zip.test(e.name)))) continue;
-        rawList.push({ e, name: e.name, isDir, mtime: 0 });
-      }
-      const filtered = filterLatestLib(rawList);
-      for (const item of filtered) {
-        if (n > MAX_SCAN) break;
-        const full = path.join(dir, item.name);
-        if (item.isDir) {
-          walk(full, d + 1);
-        } else {
-          const parent = path.basename(dir);
-          const isRootDir = d === 0;
-          const folderName = isRootDir ? (rootNorm || (KINDS.audio.test(item.name) ? 'BGM' : '')) : parent;
-          files.push({ full, name: item.name, parent: isRootDir ? '' : parent, category: folderName, mtime: 0 }); n++;
-        }
-      }
-    })(Lib.root, 0);
-    return (Lib.scan = files);
+    if (!IS_ELECTRON || !Lib.root) return [];
+    // Electron環境では同期スキャン（fs.readdirSync）へフォールバックせず、キャッシュ結果を即返却しつつ非同期IPCスキャンを起動
+    if (!scanAsyncPromise) {
+      const targetRoot = Lib.root;
+      void scanFilesAsync().then(() => {
+        if (Lib.root === targetRoot && Lib.scan) notifyCommon();
+      });
+    }
+    return Array.isArray(Lib.lastScan) ? Lib.lastScan : [];
   }
 
   let scanAsyncPromise = null;
   async function scanFilesAsync() {
     if (Lib.scan) return Lib.scan;
     if (scanAsyncPromise) return scanAsyncPromise;
-    if (!IS_ELECTRON || !fs || !Lib.root) return (Lib.scan = []);
+    if (!IS_ELECTRON || !Lib.root) return (Lib.scan = []);
     const targetRoot = Lib.root;
+    const ipc = getIpc();
     scanAsyncPromise = (async () => {
-      const files = []; let n = 0, dirOps = 0;
+      const files = [];
+      if (ipc) {
+        try {
+          if (isCloudSyncBusy()) await new Promise(r => deferUntilCloudIdle(r, 1000));
+          const exMap = await ipc.invoke('taku:paths-exists-batch', [targetRoot]);
+          Lib.rootExists = !!(exMap && exMap[targetRoot]);
+          if (!Lib.rootExists) {
+            if (Lib.root === targetRoot) Lib.scan = files;
+            return files;
+          }
+          const rawItems = await ipc.invoke('taku:scan-dir-async', {
+            rootPath: targetRoot,
+            maxDepth: 8,
+            exts: SCAN_EXTS,
+            includeMeta: false,
+            includeDirs: false,
+            maxFiles: MAX_SCAN * 2
+          });
+          if (Lib.root !== targetRoot) return files;
+          const rootNorm = baseOfPath(targetRoot);
+          const byFolder = new Map();
+          for (const it of (Array.isArray(rawItems) ? rawItems : [])) {
+            if (!it || !it.path || !it.name) continue;
+            if (isOldVersionLib(it.name) || /\.(txt|md)$/i.test(it.name)) continue;
+            if (!(KINDS.audio.test(it.name) || KINDS.img.test(it.name) || KINDS.video.test(it.name) || KINDS.pdf.test(it.name) || KINDS.zip.test(it.name))) continue;
+            const folder = String(it.folder || '');
+            if (folder) {
+              const segs = folder.split('/').filter(Boolean);
+              if (segs.some(seg => isOldVersionLib(seg))) continue;
+            }
+            if (!byFolder.has(folder)) byFolder.set(folder, []);
+            byFolder.get(folder).push({ name: it.name, isDir: false, full: it.path, mtime: Number(it.mtimeMs || 0) });
+          }
+          let n = 0;
+          for (const [folder, arr] of byFolder.entries()) {
+            const filtered = arr.length > 1 ? filterLatestLib(arr) : arr;
+            const isRootDir = !folder;
+            const parent = isRootDir ? '' : folder.split('/').pop();
+            for (const item of filtered) {
+              if (n >= MAX_SCAN) break;
+              const folderName = isRootDir ? (rootNorm || (KINDS.audio.test(item.name) ? 'BGM' : '')) : parent;
+              files.push({ full: item.full, name: item.name, parent, category: folderName, mtime: item.mtime || 0 });
+              n++;
+            }
+            if (n >= MAX_SCAN) break;
+          }
+          if (A() && typeof A().markPathsExist === 'function') {
+            A().markPathsExist(files.map(f => f.full), true);
+          }
+          if (Lib.root === targetRoot) {
+            Lib.scan = files;
+            Lib.lastScan = files;
+            try { window.dispatchEvent(new CustomEvent('ccf-common-scan-updated', { detail: { root: targetRoot, count: files.length } })); } catch (_) { }
+          }
+          return files;
+        } catch (e) {
+          if (typeof logSoft === 'function') logSoft('scanFilesAsyncIpc', e);
+          if (Lib.root === targetRoot) Lib.scan = files;
+          return files;
+        }
+      }
+
+      // 非IPC環境フォールバック（fs.promises）
+      if (typeof fs === 'undefined' || !fs || !fs.promises) return (Lib.scan = []);
+      let n = 0, dirOps = 0;
       try {
         await fs.promises.access(targetRoot);
         Lib.rootExists = true;
@@ -719,15 +851,121 @@
         }
       };
       await walk(targetRoot, 0);
-      if (Lib.root === targetRoot) { Lib.scan = files; Lib.lastScan = files; }
+      if (Lib.root === targetRoot) {
+        Lib.scan = files;
+        Lib.lastScan = files;
+        try { window.dispatchEvent(new CustomEvent('ccf-common-scan-updated', { detail: { root: targetRoot, count: files.length } })); } catch (_) { }
+      }
       return files;
     })().finally(() => { scanAsyncPromise = null; });
     return scanAsyncPromise;
   }
 
+  /** メインプロセスIPC（taku:scan-dir-async）を利用したシナリオ監視フォルダ非同期探索 */
+  async function discoverScenarioEntriesAsync(rootDir, opts) {
+    if (!IS_ELECTRON || !rootDir) return [];
+    const ipc = getIpc();
+    const maxDepth = Math.min(7, Math.max(1, Number((opts && opts.maxDepth) || 5)));
+    const scanDepth = Math.min(7, maxDepth + 2);
+    if (ipc && A() && typeof A().discoverScenarioEntriesFromScanList === 'function') {
+      try {
+        const scanList = await ipc.invoke('taku:scan-dir-async', {
+          rootPath: rootDir,
+          maxDepth: scanDepth,
+          includeMeta: false,
+          includeDirs: true
+        });
+        const nextOpts = Object.assign({}, opts || {}, { maxDepth });
+        const entries = A().discoverScenarioEntriesFromScanList(rootDir, Array.isArray(scanList) ? scanList : [], nextOpts);
+        if (typeof A().markPathsExist === 'function') {
+          A().markPathsExist(entries.map(e => e && e.p).filter(Boolean), true);
+        }
+        return entries;
+      } catch (e) {
+        if (typeof logSoft === 'function') logSoft('discoverScenarioEntriesAsync', e);
+        return [];
+      }
+    }
+    const dnd = CCF.dnd;
+    if (dnd && typeof dnd.discoverScenarioEntries === 'function') {
+      return dnd.discoverScenarioEntries(rootDir, opts) || [];
+    }
+    return [];
+  }
+
+  /** メインプロセスIPC（taku:scan-dir-async）を利用した個別シナリオフォルダ非同期スキャン */
+  async function scanFolderAsync(dirPath, opts) {
+    if (!IS_ELECTRON || !dirPath) return { items: [] };
+    const ipc = getIpc();
+    const dnd = CCF.dnd;
+    if (!ipc) {
+      if (dnd && typeof dnd.scanFolder === 'function') return dnd.scanFolder(dirPath, opts) || { items: [] };
+      return { items: [] };
+    }
+    try {
+      const skipStat = !!(opts && opts.skipStat);
+      const rawItems = await ipc.invoke('taku:scan-dir-async', {
+        rootPath: dirPath,
+        maxDepth: 6,
+        includeMeta: !skipStat,
+        includeDirs: false
+      });
+      const rootBase = baseOfPath(dirPath);
+      const typeOfFn = (dnd && typeof dnd.typeOf === 'function')
+        ? dnd.typeOf
+        : (n => KINDS.img.test(n) ? 'image' : KINDS.video.test(n) ? 'video' : KINDS.audio.test(n) ? 'audio' : /\.pdf$/i.test(n) ? 'pdf' : KINDS.zip.test(n) ? 'zip' : /\.(txt|html?|md|markdown|docx?)$/i.test(n) ? 'doc' : '');
+      const byFolder = new Map();
+      for (const it of (Array.isArray(rawItems) ? rawItems : [])) {
+        if (!it || !it.path || !it.name) continue;
+        if (isOldVersionLib(it.name)) continue;
+        const folder = String(it.folder || '');
+        if (folder) {
+          const segs = folder.split('/').filter(Boolean);
+          if (segs.some(seg => isOldVersionLib(seg))) continue;
+        }
+        const t = typeOfFn(it.name);
+        if (!t) continue;
+        if (!byFolder.has(folder)) byFolder.set(folder, []);
+        byFolder.get(folder).push({ name: it.name, isDir: false, full: it.path, type: t, mtime: Number(it.mtimeMs || 0) });
+      }
+      const items = [];
+      const existPaths = [];
+      for (const [folder, arr] of byFolder.entries()) {
+        const kept = arr.length > 1 ? filterLatestLib(arr) : arr;
+        const parent = folder ? folder.split('/').pop() : rootBase;
+        for (const f of kept) {
+          const isDoc = (dnd && typeof dnd.isDocAssetName === 'function')
+            ? (f.type === 'pdf' || f.type === 'doc' || dnd.isDocAssetName(f.name))
+            : (f.type === 'pdf' || f.type === 'doc');
+          const cat = isDoc
+            ? '資料'
+            : (f.type === 'audio'
+              ? ((parent && parent !== rootBase && !M.isUnclassifiedCat(parent)) ? parent : 'BGM')
+              : M.inferSmartCategory(f.name, parent === rootBase ? '' : parent));
+          items.push({
+            type: f.type,
+            name: stripAssetExt(f.name) || f.name,
+            origName: f.name,
+            path: f.full,
+            category: cat || '',
+            mtime: f.mtime || 0
+          });
+          existPaths.push(f.full);
+        }
+      }
+      if (A() && typeof A().markPathsExist === 'function' && existPaths.length) {
+        A().markPathsExist(existPaths, true);
+      }
+      return { items };
+    } catch (e) {
+      if (typeof logSoft === 'function') logSoft('scanFolderAsync', e);
+      return { items: [] };
+    }
+  }
+
   let tagging = false;
   const MAX_ID3_ON_DEMAND = 50;
-  // ID3タグの自動一括走査を廃止し、表示中の音声カード／音声タブ（最大50件ずつ）のみをオンデマンドで軽量読み取りする
+  // ID3タグの自動一括走査を廃止し、表示中の音声カード／音声タブ（最大50件ずつ）のみをオンデマンドでメインプロセスIPC非同期読み取りする
   function ensureAudioTags(itemsOrPaths) {
     if (!IS_ELECTRON || !A() || tagging) return;
     const list = Array.isArray(itemsOrPaths) ? itemsOrPaths : [];
@@ -742,6 +980,20 @@
     if (!paths.length) return;
     tagging = true;
     const myGen = tagGen;
+    const notifyUpdated = (parsedAny) => {
+      tagging = false;
+      if (!parsedAny || myGen !== tagGen) return;
+      invalidateCommonCache();
+      if (CCF.S && CCF.S.view === 'assets') renderAssetListOnly();
+      try { if (document.body && document.body.dataset.activeTab === 'galleryTab' && typeof renderGalleryAll === 'function') renderGalleryAll(); } catch (_) { }
+      try { if (A() && A().refreshModal) A().refreshModal(); } catch (_) { }
+    };
+    if (getIpc() && typeof A().readAudioId3Batch === 'function') {
+      void A().readAudioId3Batch(paths).then(res => {
+        notifyUpdated(!!(res && Object.keys(res).length));
+      }).catch(() => { tagging = false; });
+      return;
+    }
     let i = 0, parsedAny = false;
     const step = () => {
       if (myGen !== tagGen) { tagging = false; return; }
@@ -754,13 +1006,7 @@
       if (i < paths.length) {
         setTimeout(step, 24);
       } else {
-        tagging = false;
-        if (parsedAny) {
-          invalidateCommonCache();
-          if (CCF.S && CCF.S.view === 'assets') renderAssetListOnly();
-          try { if (document.body && document.body.dataset.activeTab === 'galleryTab' && typeof renderGalleryAll === 'function') renderGalleryAll(); } catch (_) { }
-          try { if (A() && A().refreshModal) A().refreshModal(); } catch (_) { }
-        }
+        notifyUpdated(parsedAny);
       }
     };
     setTimeout(step, 0);
@@ -828,16 +1074,35 @@
       + `<option value="${NONE}"${Lib.refFolder === NONE ? ' selected' : ''}>（未分類）（${countOf(NONE)}）</option>`;
   }
 
+  function destroyAssetVGrids() {
+    if (assetsVGrid) { try { assetsVGrid.destroy(); } catch (_) { } assetsVGrid = null; }
+    while (folderVGrids.length) {
+      const vg = folderVGrids.pop();
+      try { vg.destroy(); } catch (_) { }
+    }
+  }
+
+  function refreshAssetVGrids() {
+    if (assetsVGrid && !assetsVGrid._destroyed) assetsVGrid.refresh(true);
+    for (let i = 0; i < folderVGrids.length; i++) {
+      if (folderVGrids[i] && !folderVGrids[i]._destroyed) folderVGrids[i].refresh(true);
+    }
+  }
+
   function renderAssetRow(r) {
     const folderLbl = A() ? A().folderLabel : (f => f || '（未分類）');
     if (r.type === 'zip' && r.path && (IS_ELECTRON || (window.WebBridge && WebBridge.isAssetRef(r.path)))) {
       return `<div class="ccf-asset-row is-zip"><div class="ccf-asset-main">${zipRowHtml(r.path, r.name, 0)}</div></div>`;
     }
-    const src = resolveAssetImgSrc(r);
+    const isLocalPath = !!(r.type === 'image' && !r.missing && !r.dataUrl && r.path && !/^(?:@img:|cloud-asset:|data:|blob:|https?:)/i.test(r.path) && !(window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(r.path)));
+    const cachedLocalThumb = (isLocalPath && window.TakuLocalThumb && typeof window.TakuLocalThumb.getUrl === 'function') ? window.TakuLocalThumb.getUrl(r.path) : '';
+    const src = cachedLocalThumb || resolveAssetImgSrc(r);
+    const thumbAttr = (isLocalPath && !cachedLocalThumb && (!window.TakuLocalThumb || !window.TakuLocalThumb.has(r.path))) ? `data-thumb-path="${esc(r.path)}"` : '';
     const playKey = r.path || src;
     const play = r.type === 'audio' && playKey ? `<button type="button" class="ccf-mini${audioKey === playKey ? ' is-playing' : ''}" data-lib="play" data-path="${esc(playKey)}" title="試聴">${audioKey === playKey ? '■' : '▶'}</button>` : '';
+    const extraThumb = `loading="lazy" decoding="async" alt=""${thumbAttr ? ' ' + thumbAttr : ''}`;
     const thumb = r.type === 'image' && src
-      ? (A() && A().assetImgTag ? A().assetImgTag(src, 'ccf-asset-thumb', 'loading="lazy" decoding="async" alt=""') : `<img class="ccf-asset-thumb" src="${esc(src)}" loading="lazy" decoding="async" alt="">`)
+      ? (A() && A().assetImgTag ? A().assetImgTag(src, 'ccf-asset-thumb', extraThumb) : `<img class="ccf-asset-thumb" src="${esc(src)}" ${extraThumb}>`)
       : `<span class="ccf-asset-ico">${nameIcon(r.name)}</span>`;
     const tagsHtml = A() ? A().tagBadges(r.path, r.customTags, true) : '';
     const usageHtml = (r.type === 'audio' && r.path && A()) ? A().usageBadge(r.path) : '';
@@ -854,22 +1119,66 @@
     </div>`;
   }
 
-  function assetListHtml(vis, allSourceItems) {
-    if (listObs) { try { listObs.disconnect(); } catch (_) { } listObs = null; }
-    listPager = null;
-    folderPagers.clear();
-    if (!vis.length) {
-      if (!allSourceItems.length) {
-        if (Lib.source === 'common') {
-          return IS_ELECTRON && !Lib.root
-            ? '<div class="ccf-empty">マイライブラリ（共通素材）がありません。<br>上の「📂 フォルダ選択」から共通素材フォルダを選ぶか、フォルダをここへドロップすると自動同期します。</div>'
-            : '<div class="ccf-empty">マイライブラリ（共通素材）がまだありません。「📥 追加」から画像を追加できます。</div>';
-        }
-        return '<div class="ccf-empty">このシナリオに登録された素材がありません。<br>上の「📥 追加」または PDF・BGM・フォルダのドラッグ＆ドロップで登録できます。</div>';
+  function emptyAssetsMessage(allSourceItems) {
+    if (!allSourceItems.length) {
+      if (Lib.source === 'common') {
+        return IS_ELECTRON && !Lib.root
+          ? '<div class="ccf-empty">マイライブラリ（共通素材）がありません。<br>上の「📂 フォルダ選択」から共通素材フォルダを選ぶか、フォルダをここへドロップすると自動同期します。</div>'
+          : '<div class="ccf-empty">マイライブラリ（共通素材）がまだありません。「📥 追加」から画像を追加できます。</div>';
       }
-      return '<div class="ccf-empty">条件に一致する素材がありません。種類・カテゴリ・検索語を見直してください。</div>';
+      return '<div class="ccf-empty">このシナリオに登録された素材がありません。<br>上の「📥 追加」または PDF・BGM・フォルダのドラッグ＆ドロップで登録できます。</div>';
     }
+    return '<div class="ccf-empty">条件に一致する素材がありません。種類・カテゴリ・検索語を見直してください。</div>';
+  }
+
+  function createAssetsVGrid(scrollContainer, hostEl, items, fixedRowHeight, emptyHtml, resetScroll) {
+    if (typeof window.TakuVirtualGrid !== 'function') {
+      hostEl.innerHTML = items.length ? items.map(renderAssetRow).join('') : (emptyHtml || '');
+      if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(hostEl);
+      return null;
+    }
+    let vg = null;
+    vg = new window.TakuVirtualGrid({
+      scrollContainer,
+      host: hostEl,
+      items: [],
+      mode: 'grid',
+      minColWidth: 240,
+      rowHeight: 68,
+      gap: 6,
+      overscanRows: 2,
+      fixedRowHeight,
+      emptyHtml: emptyHtml || '',
+      renderItem: renderAssetRow,
+      onAfterRender: info => {
+        if (IS_ELECTRON && vg) {
+          const slice = vg.items.slice(info.startIndex, info.endIndex);
+          if (slice.some(r => r && r.type === 'audio' && r.path)) {
+            setTimeout(() => ensureAudioTags(slice.slice(0, MAX_ID3_ON_DEMAND)), 0);
+          }
+        }
+        if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(hostEl);
+      }
+    });
+    vg.setItems(items, { resetScroll: !!resetScroll });
+    return vg;
+  }
+
+  function mountAssetsVirtual(listEl, vis, allSourceItems, opts) {
+    if (!listEl) return;
+    const resetScroll = !!(opts && opts.resetScroll);
+    if (!vis.length) {
+      destroyAssetVGrids();
+      listEl.classList.remove('is-virtual');
+      listEl.classList.toggle('is-folder-mode', Lib.viewMode === 'folder');
+      listEl.innerHTML = emptyAssetsMessage(allSourceItems);
+      return;
+    }
+
     if (Lib.viewMode === 'folder') {
+      destroyAssetVGrids();
+      listEl.classList.remove('is-virtual');
+      listEl.classList.add('is-folder-mode');
       const normF = A() ? A().normFolder : (c => c || '');
       const folderLbl = A() ? A().folderLabel : (f => f || '（未分類）');
       const groups = new Map();
@@ -884,32 +1193,22 @@
         return a.localeCompare(b, 'ja', { numeric: true });
       });
       const forceOpen = !!(Lib.q.trim() || Lib.tag || Lib.refFolder !== '*');
-      const audioOnDemand = [];
-      const html = keys.map(fk => {
+      const openGroups = [];
+      listEl.innerHTML = keys.map(fk => {
         const list = groups.get(fk) || [];
         const label = fk === NONE ? '（未分類）' : folderLbl(fk);
         const open = forceOpen || Lib.refOpen.has(fk);
         const catDrop = fk === NONE ? '' : fk;
         const thumbs = !open ? list.slice(0, 4).map(r => {
-          const src = r.type === 'image' ? resolveAssetImgSrc(r) : '';
+          const isLocal = !!(r.type === 'image' && !r.missing && !r.dataUrl && r.path && !/^(?:@img:|cloud-asset:|data:|blob:|https?:)/i.test(r.path) && !(window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(r.path)));
+          const cachedT = (isLocal && window.TakuLocalThumb) ? window.TakuLocalThumb.getUrl(r.path) : '';
+          const src = cachedT || (r.type === 'image' ? resolveAssetImgSrc(r) : '');
+          const tAttr = (isLocal && !cachedT && (!window.TakuLocalThumb || !window.TakuLocalThumb.has(r.path))) ? ` data-thumb-path="${esc(r.path)}"` : '';
           return r.type === 'image' && src
-            ? (A() && A().assetImgTag ? A().assetImgTag(src, 'ccf-folder-miniimg', 'loading="lazy" decoding="async" alt=""') : `<img class="ccf-folder-miniimg" src="${esc(src)}" loading="lazy" decoding="async" alt="">`)
+            ? (A() && A().assetImgTag ? A().assetImgTag(src, 'ccf-folder-miniimg', `loading="lazy" decoding="async" alt=""${tAttr}`) : `<img class="ccf-folder-miniimg" src="${esc(src)}"${tAttr} loading="lazy" decoding="async" alt="">`)
             : `<span class="ccf-folder-miniico">${nameIcon(r.name)}</span>`;
         }).join('') : '';
-        let bodyHtml = '';
-        if (open) {
-          const initCnt = Math.min(PAGE_SIZE, list.length);
-          const chunk = list.slice(0, initCnt);
-          if (audioOnDemand.length < MAX_ID3_ON_DEMAND) {
-            chunk.forEach(r => { if (r.type === 'audio' && r.path && audioOnDemand.length < MAX_ID3_ON_DEMAND) audioOnDemand.push(r); });
-          }
-          const rem = list.length - initCnt;
-          const moreHtml = rem > 0
-            ? `<div class="ccf-more-wrap" data-lib-morewrap="folder" data-folder="${esc(fk)}"><button type="button" class="ccf-btn" data-lib="fmore" data-folder="${esc(fk)}">さらに${PAGE_SIZE}件を表示（残り${rem}件）</button></div>`
-            : '';
-          if (rem > 0) folderPagers.set(fk, { list, offset: initCnt });
-          bodyHtml = `<div class="ccf-folder-body">${chunk.map(renderAssetRow).join('')}${moreHtml}</div>`;
-        }
+        if (open) openGroups.push({ fk, list });
         return `<div class="ccf-folder-sec${open ? ' open' : ''}">
           <button type="button" class="ccf-folder-head" data-lib="foldertoggle" data-folder="${esc(fk)}" data-libdrop="refcat" data-cat="${esc(catDrop)}" aria-expanded="${open}">
             <span class="ccf-caret">${open ? '▾' : '▸'}</span>
@@ -917,86 +1216,35 @@
             <span class="ccf-folder-cnt">(${list.length})</span>
             ${thumbs ? `<span class="ccf-folder-thumbs">${thumbs}</span>` : ''}
           </button>
-          ${bodyHtml}
+          ${open ? `<div class="ccf-folder-body is-virtual"><div class="ccf-assets-vgrid" data-lib-fk="${esc(fk)}"></div></div>` : ''}
         </div>`;
       }).join('');
-      if (audioOnDemand.length) setTimeout(() => ensureAudioTags(audioOnDemand), 0);
-      return html;
+      if (resetScroll) listEl.scrollTop = 0;
+      const hosts = listEl.querySelectorAll('.ccf-assets-vgrid[data-lib-fk]');
+      for (let i = 0; i < openGroups.length; i++) {
+        const g = openGroups[i];
+        const hostEl = hosts[i];
+        if (!hostEl) continue;
+        const hasOpenZip = IS_ELECTRON && g.list.some(r => r.type === 'zip' && isZipOpen(r.path));
+        const vg = createAssetsVGrid(listEl, hostEl, g.list, !hasOpenZip, '', false);
+        if (vg) folderVGrids.push(vg);
+      }
+      if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(listEl);
+      return;
     }
-    const initCnt = Math.min(PAGE_SIZE, vis.length);
-    const chunk = vis.slice(0, initCnt);
-    const rem = vis.length - initCnt;
-    const moreHtml = rem > 0
-      ? `<div class="ccf-more-wrap" data-lib-morewrap="list"><button type="button" class="ccf-btn" data-lib="loadmore">さらに${PAGE_SIZE}件を表示（残り${rem}件）</button></div>`
-      : '';
-    if (rem > 0) listPager = { list: vis, offset: initCnt };
-    if (IS_ELECTRON && chunk.some(r => r.type === 'audio' && r.path)) {
-      setTimeout(() => ensureAudioTags(chunk), 0);
-    }
-    return chunk.map(renderAssetRow).join('') + moreHtml;
-  }
 
-  function appendListMore() {
-    const body = $('ccfTrayBody');
-    if (!body || !listPager || listPager.offset >= listPager.list.length) return;
-    const wrap = body.querySelector('[data-lib-morewrap="list"]');
-    if (!wrap) return;
-    const chunk = listPager.list.slice(listPager.offset, listPager.offset + PAGE_SIZE);
-    wrap.insertAdjacentHTML('beforebegin', chunk.map(renderAssetRow).join(''));
-    if (IS_ELECTRON && chunk.some(r => r.type === 'audio' && r.path)) {
-      setTimeout(() => ensureAudioTags(chunk), 0);
+    listEl.classList.remove('is-folder-mode');
+    listEl.classList.add('is-virtual');
+    const hasOpenZip = IS_ELECTRON && vis.some(r => r.type === 'zip' && isZipOpen(r.path));
+    if (assetsVGrid && !assetsVGrid._destroyed && assetsVGrid.host && assetsVGrid.host.isConnected && listEl.contains(assetsVGrid.host)) {
+      assetsVGrid.fixedRowHeight = !hasOpenZip;
+      assetsVGrid.setItems(vis, { resetScroll });
+      return;
     }
-    listPager.offset += chunk.length;
-    const rem = listPager.list.length - listPager.offset;
-    if (rem <= 0) {
-      if (listObs) { try { listObs.unobserve(wrap); } catch (_) { } }
-      wrap.remove();
-      listPager = null;
-    } else {
-      const btn = wrap.querySelector('[data-lib="loadmore"]');
-      if (btn) btn.textContent = `さらに${PAGE_SIZE}件を表示（残り${rem}件）`;
-    }
-    if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(body);
-  }
-
-  function appendFolderMore(fk) {
-    const body = $('ccfTrayBody');
-    const st = folderPagers.get(fk);
-    if (!body || !st || st.offset >= st.list.length) return;
-    const wrap = Array.from(body.querySelectorAll('[data-lib-morewrap="folder"]')).find(w => w.dataset.folder === fk);
-    if (!wrap) return;
-    const chunk = st.list.slice(st.offset, st.offset + PAGE_SIZE);
-    wrap.insertAdjacentHTML('beforebegin', chunk.map(renderAssetRow).join(''));
-    if (IS_ELECTRON && chunk.some(r => r.type === 'audio' && r.path)) {
-      setTimeout(() => ensureAudioTags(chunk), 0);
-    }
-    st.offset += chunk.length;
-    const rem = st.list.length - st.offset;
-    if (rem <= 0) {
-      if (listObs) { try { listObs.unobserve(wrap); } catch (_) { } }
-      wrap.remove();
-      folderPagers.delete(fk);
-    } else {
-      const btn = wrap.querySelector('[data-lib="fmore"]');
-      if (btn) btn.textContent = `さらに${PAGE_SIZE}件を表示（残り${rem}件）`;
-    }
-    if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(body);
-  }
-
-  function attachListPager(listEl) {
-    if (listObs) { try { listObs.disconnect(); } catch (_) { } listObs = null; }
-    if (!listEl || typeof IntersectionObserver !== 'function') return;
-    const wraps = listEl.querySelectorAll('[data-lib-morewrap]');
-    if (!wraps.length) return;
-    listObs = new IntersectionObserver(entries => {
-      entries.forEach(en => {
-        if (!en.isIntersecting) return;
-        const w = en.target;
-        if (w.dataset.libMorewrap === 'list') appendListMore();
-        else if (w.dataset.libMorewrap === 'folder') appendFolderMore(w.dataset.folder || NONE);
-      });
-    }, { root: listEl, rootMargin: '160px' });
-    wraps.forEach(w => listObs.observe(w));
+    destroyAssetVGrids();
+    listEl.innerHTML = '<div class="ccf-assets-vgrid"></div>';
+    const hostEl = listEl.firstElementChild;
+    assetsVGrid = createAssetsVGrid(listEl, hostEl, vis, !hasOpenZip, emptyAssetsMessage(allSourceItems), resetScroll);
   }
 
   function syncBulkControls(vis) {
@@ -1015,23 +1263,24 @@
     }
   }
 
-  function renderAssetListOnly() {
+  function renderAssetListOnly(opts) {
     const body = $('ccfTrayBody'); if (!body) return;
     if (CCF.S && CCF.S.view !== 'assets') return;
     const listEl = body.querySelector('.ccf-assets-list');
     if (!listEl) return render();
     const all = currentSourceItems();
     const vis = filteredItems();
-    const keepTop = listEl.scrollTop;
-    listEl.classList.toggle('is-folder-mode', Lib.viewMode === 'folder');
-    listEl.innerHTML = assetListHtml(vis, all);
-    listEl.scrollTop = keepTop;
-    attachListPager(listEl);
+    const resetScroll = !!(opts && opts.resetScroll);
+    const keepTop = resetScroll ? 0 : listEl.scrollTop;
+    mountAssetsVirtual(listEl, vis, all, { resetScroll });
+    if (!resetScroll && keepTop > 0) {
+      listEl.scrollTop = keepTop;
+      refreshAssetVGrids();
+    }
     const hitEl = body.querySelector('#ccfAssetsHit');
     if (hitEl) hitEl.textContent = (vis.length === all.length ? `${all.length}件` : `${vis.length} / ${all.length}件`);
     syncBulkControls(vis);
     if (typeof CCF.updateAssetCount === 'function') CCF.updateAssetCount();
-    if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(body);
   }
 
   function refreshTree() { renderAssetListOnly(); }
@@ -1091,11 +1340,18 @@
       <span class="ccf-muted ccf-assets-hit" id="ccfAssetsHit">${hitText}</span>
     </div>`;
 
+    destroyAssetVGrids();
     body.innerHTML = `${srcBar}${filterBar}
-      <div class="ccf-assets-list${Lib.viewMode === 'folder' ? ' is-folder-mode' : ''}" data-libdrop="refcat" data-cat="${esc(dropCat)}">${assetListHtml(vis, allSourceItems)}</div>`;
+      <div class="ccf-assets-list${Lib.viewMode === 'folder' ? ' is-folder-mode' : ''}" data-libdrop="refcat" data-cat="${esc(dropCat)}"></div>`;
 
     const newList = body.querySelector('.ccf-assets-list');
-    if (newList) { newList.scrollTop = keepTop; attachListPager(newList); }
+    if (newList) {
+      mountAssetsVirtual(newList, vis, allSourceItems, { resetScroll: false });
+      if (keepTop > 0) {
+        newList.scrollTop = keepTop;
+        refreshAssetVGrids();
+      }
+    }
     if (hadQFocus) {
       const nq = body.querySelector('[data-lib-q]');
       if (nq) {
@@ -1104,7 +1360,6 @@
       }
     }
     if (typeof CCF.updateAssetCount === 'function') CCF.updateAssetCount();
-    if (A() && A().fillCloudAssetsIn) void A().fillCloudAssetsIn(body);
   }
 
   // ---- fs.watch（マイライブラリ監視） ----
@@ -1114,38 +1369,50 @@
   }
   function startWatch() {
     stopWatch();
-    if (!IS_ELECTRON || !Lib.root || !fs.existsSync(Lib.root)) return;
-    try {
-      watcher = fs.watch(Lib.root, { recursive: true }, (_ev, fname) => {
-        if (isSyncingLib || isSyncingScn || Date.now() < ignoreWatchUntil) return;
-        if (shouldIgnoreWatchPath(fname)) return;
-        clearTimeout(libWatchTimer);
-        const runLibWatch = () => {
-          libWatchTimer = null;
+    if (!IS_ELECTRON || !Lib.root) return;
+    const targetRoot = Lib.root;
+    const attach = () => {
+      if (Lib.root !== targetRoot || watcher) return;
+      try {
+        watcher = fs.watch(targetRoot, { recursive: true }, (_ev, fname) => {
           if (isSyncingLib || isSyncingScn || Date.now() < ignoreWatchUntil) return;
-          if (isCloudSyncBusy()) {
-            deferUntilCloudIdle(() => {
-              if (!libWatchTimer) libWatchTimer = setTimeout(runLibWatch, 800);
-            }, 1500);
-            return;
-          }
-          isSyncingLib = true;
-          try {
-            Lib.cache.clear(); Lib.scan = null; Lib.rootExists = false; Lib.tagsDone = false; invalidateCommonCache();
-            if (A() && A().invalidateUnified) A().invalidateUnified(null, true);
-            if ((CCF.S && CCF.S.view === 'assets') || document.querySelector('.ccf-am-ov') || (document.body && document.body.dataset.activeTab === 'galleryTab')) {
-              void scanFilesAsync().then(() => notifyCommon());
+          if (shouldIgnoreWatchPath(fname)) return;
+          clearTimeout(libWatchTimer);
+          const runLibWatch = () => {
+            libWatchTimer = null;
+            if (isSyncingLib || isSyncingScn || Date.now() < ignoreWatchUntil) return;
+            if (isCloudSyncBusy()) {
+              deferUntilCloudIdle(() => {
+                if (!libWatchTimer) libWatchTimer = setTimeout(runLibWatch, 800);
+              }, 1500);
+              return;
             }
-          } finally {
-            isSyncingLib = false;
-            ignoreWatchUntil = Date.now() + 1500;
-          }
-        };
-        libWatchTimer = setTimeout(runLibWatch, 1600);
-      });
-    } catch (e) {
-      if (typeof logSoft === 'function') logSoft('libWatch', e);
+            isSyncingLib = true;
+            try {
+              Lib.cache.clear(); Lib.scan = null; Lib.rootExists = false; Lib.tagsDone = false; invalidateCommonCache();
+              if (A() && A().invalidateUnified) A().invalidateUnified(null, true);
+              if ((CCF.S && CCF.S.view === 'assets') || document.querySelector('.ccf-am-ov') || (document.body && document.body.dataset.activeTab === 'galleryTab')) {
+                void scanFilesAsync().then(() => notifyCommon());
+              }
+            } finally {
+              isSyncingLib = false;
+              ignoreWatchUntil = Date.now() + 1500;
+            }
+          };
+          libWatchTimer = setTimeout(runLibWatch, 1600);
+        });
+      } catch (e) {
+        if (typeof logSoft === 'function') logSoft('libWatch', e);
+      }
+    };
+    const ipc = getIpc();
+    if (ipc) {
+      void ipc.invoke('taku:paths-exists-batch', [targetRoot]).then(ex => {
+        if (ex && ex[targetRoot]) attach();
+      }).catch(() => { });
+      return;
     }
+    if (typeof fs !== 'undefined' && fs && fs.existsSync(targetRoot)) attach();
   }
 
   function saveWatchFoldersToState(skipSave) {
@@ -1223,63 +1490,70 @@
     });
 
     let added = 0, updated = 0, skipped = 0;
-    for (const ent of (fileEntries || [])) {
-      const f = ent && (ent.file || ent);
-      if (!f || !f.name) continue;
-      const rel = String((ent && ent.rel) || f.webkitRelativePath || f.name);
-      const parts = rel.split('/').filter(Boolean);
-      if (parts.some(p => p.startsWith('.') || p === 'node_modules' || p === '__MACOSX' || p === '_TRPG_Data' || M.isOldFolderName(p))) continue;
-      if (/\.(txt|md)$/i.test(f.name)) continue;
-      const isImg = KINDS.img.test(f.name);
-      const type = isImg ? 'image' : KINDS.video.test(f.name) ? 'video' : KINDS.audio.test(f.name) ? 'audio' : /\.pdf$/i.test(f.name) ? 'pdf' : KINDS.zip.test(f.name) ? 'zip' : '';
-      if (!type) continue;
-      const parent = parts.length >= 2 ? parts[parts.length - 2] : '';
-      const cat = normStdCat((parent && parent !== rootName) ? parent : (type === 'audio' ? 'BGM' : ''));
-      const mtime = Number(f.lastModified || 0);
-      const key = f.name.trim().toLowerCase();
+    const execWebCommon = async () => {
+      for (const ent of (fileEntries || [])) {
+        const f = ent && (ent.file || ent);
+        if (!f || !f.name) continue;
+        const rel = String((ent && ent.rel) || f.webkitRelativePath || f.name);
+        const parts = rel.split('/').filter(Boolean);
+        if (parts.some(p => p.startsWith('.') || p === 'node_modules' || p === '__MACOSX' || p === '_TRPG_Data' || M.isOldFolderName(p))) continue;
+        if (/\.(txt|md)$/i.test(f.name)) continue;
+        const isImg = KINDS.img.test(f.name);
+        const type = isImg ? 'image' : KINDS.video.test(f.name) ? 'video' : KINDS.audio.test(f.name) ? 'audio' : /\.pdf$/i.test(f.name) ? 'pdf' : KINDS.zip.test(f.name) ? 'zip' : '';
+        if (!type) continue;
+        const parent = parts.length >= 2 ? parts[parts.length - 2] : '';
+        const cat = normStdCat((parent && parent !== rootName) ? parent : (type === 'audio' ? 'BGM' : ''));
+        const mtime = Number(f.lastModified || 0);
+        const key = f.name.trim().toLowerCase();
 
-      if (isImg) {
-        if (byImgName.has(key)) {
-          const idx = byImgName.get(key), cur = appState.imageAssets[idx];
-          if (!mtime || !cur.mtime || mtime <= cur.mtime) { skipped++; continue; }
+        if (isImg) {
+          if (byImgName.has(key)) {
+            const idx = byImgName.get(key), cur = appState.imageAssets[idx];
+            if (!mtime || !cur.mtime || mtime <= cur.mtime) { skipped++; continue; }
+            const du = await webFileToDataUrl(f);
+            if (du) {
+              appState.imageAssets[idx] = Object.assign({}, cur, { dataUrl: du, mtime, category: cat || cur.category || '' });
+              updated++;
+            }
+            continue;
+          }
           const du = await webFileToDataUrl(f);
           if (du) {
-            appState.imageAssets[idx] = Object.assign({}, cur, { dataUrl: du, mtime, category: cat || cur.category || '' });
-            updated++;
+            if (cat && !appState.commonCats.includes(cat)) appState.commonCats.push(cat);
+            byImgName.set(key, appState.imageAssets.length);
+            appState.imageAssets.push({ id: M.newId(), name: f.name, origName: f.name, dataUrl: du, category: cat, tags: [], mtime, addedAt: Date.now() });
+            added++;
           }
-          continue;
-        }
-        const du = await webFileToDataUrl(f);
-        if (du) {
-          if (cat && !appState.commonCats.includes(cat)) appState.commonCats.push(cat);
-          byImgName.set(key, appState.imageAssets.length);
-          appState.imageAssets.push({ id: M.newId(), name: f.name, origName: f.name, dataUrl: du, category: cat, tags: [], mtime, addedAt: Date.now() });
-          added++;
-        }
-      } else if (window.WebBridge && WebBridge.saveAssetFile) {
-        if (byRefName.has(key)) {
-          const idx = byRefName.get(key), cur = Lib.webRefs[idx];
-          if (!mtime || !cur.mtime || mtime <= cur.mtime) { skipped++; continue; }
+        } else if (window.WebBridge && WebBridge.saveAssetFile) {
+          if (byRefName.has(key)) {
+            const idx = byRefName.get(key), cur = Lib.webRefs[idx];
+            if (!mtime || !cur.mtime || mtime <= cur.mtime) { skipped++; continue; }
+            const ref = await WebBridge.saveAssetFile(f);
+            if (ref) {
+              Lib.webRefs[idx] = Object.assign({}, cur, { path: ref, mtime, category: cat || cur.category || '', rel });
+              updated++;
+            }
+            continue;
+          }
           const ref = await WebBridge.saveAssetFile(f);
           if (ref) {
-            Lib.webRefs[idx] = Object.assign({}, cur, { path: ref, mtime, category: cat || cur.category || '', rel });
-            updated++;
+            if (cat && !appState.commonCats.includes(cat)) appState.commonCats.push(cat);
+            const uid = 'lib:web:' + key + ':' + M.newId();
+            byRefName.set(key, Lib.webRefs.length);
+            Lib.webRefs.push({ uid, type, name: f.name, origName: f.name, path: ref, category: cat, rel, mtime });
+            added++;
           }
-          continue;
-        }
-        const ref = await WebBridge.saveAssetFile(f);
-        if (ref) {
-          if (cat && !appState.commonCats.includes(cat)) appState.commonCats.push(cat);
-          const uid = 'lib:web:' + key + ':' + M.newId();
-          byRefName.set(key, Lib.webRefs.length);
-          Lib.webRefs.push({ uid, type, name: f.name, origName: f.name, path: ref, category: cat, rel, mtime });
-          added++;
         }
       }
-    }
-    if (added || updated) {
-      if (typeof saveState === 'function') saveState();
-      saveWebRefs();
+      if (added || updated) {
+        if (typeof saveState === 'function') saveState(true);
+        saveWebRefs();
+      }
+    };
+    if (typeof window.runInSaveBatch === 'function') {
+      await window.runInSaveBatch(execWebCommon, { skipRefresh: true });
+    } else {
+      await execWebCommon();
     }
     invalidateCommonCache();
     notifyCommon();
@@ -1324,6 +1598,7 @@
     stopWatch();
     tagGen++; tagging = false;
     Lib.root = ''; Lib.cache.clear(); Lib.open.clear(); Lib.scan = null; Lib.webRefs = []; Lib.rootExists = false; Lib.tagsDone = false;
+    if (window.TakuLocalThumb && typeof window.TakuLocalThumb.clear === 'function') window.TakuLocalThumb.clear();
     try { localStorage.removeItem(WEB_COMMON_REFS_KEY); } catch (_) { }
     if (!IS_ELECTRON) { try { void webKvSet(WEB_COMMON_HANDLE_KEY, null); } catch (_) { } }
     saveWatchFoldersToState();
@@ -1342,7 +1617,16 @@
   }
 
   async function syncScenarioWatch(manual) {
-    if (!IS_ELECTRON || !Lib.scnWatch || !fs.existsSync(Lib.scnWatch)) return 0;
+    if (!IS_ELECTRON || !Lib.scnWatch) return 0;
+    const ipc = getIpc();
+    if (ipc) {
+      try {
+        const ex = await ipc.invoke('taku:paths-exists-batch', [Lib.scnWatch]);
+        if (!ex || !ex[Lib.scnWatch]) return 0;
+      } catch (_) { return 0; }
+    } else if (!fs || !fs.existsSync(Lib.scnWatch)) {
+      return 0;
+    }
     if (isSyncingScn) return 0;
     isSyncingScn = true;
     if (typeof window.beginSuppressDetailEdited === 'function') window.beginSuppressDetailEdited();
@@ -1353,11 +1637,13 @@
       const normPathKey = p => String(p || '').replace(/\//g, '\\').trim().toLowerCase();
       const normFileKey = n => String(n || '').normalize('NFKC').trim().toLowerCase();
 
-      const entries = (dnd && typeof dnd.discoverScenarioEntries === 'function')
-        ? dnd.discoverScenarioEntries(Lib.scnWatch, { maxDepth: 5, isWatchRoot: true })
-        : fs.readdirSync(Lib.scnWatch, { withFileTypes: true })
-          .filter(d => d.isDirectory() && !d.name.startsWith('.') && !M.isOldFolderName(d.name) && !isCatDir(d.name))
-          .map(d => ({ p: path.join(Lib.scnWatch, d.name), dir: true, type: 'dir', inheritedSystem: '', inheritedPlayerCount: '', inheritedTags: [] }));
+      const entries = ipc
+        ? await discoverScenarioEntriesAsync(Lib.scnWatch, { maxDepth: 5, isWatchRoot: true })
+        : ((dnd && typeof dnd.discoverScenarioEntries === 'function')
+          ? dnd.discoverScenarioEntries(Lib.scnWatch, { maxDepth: 5, isWatchRoot: true })
+          : fs.readdirSync(Lib.scnWatch, { withFileTypes: true })
+            .filter(d => d.isDirectory() && !d.name.startsWith('.') && !M.isOldFolderName(d.name) && !isCatDir(d.name))
+            .map(d => ({ p: path.join(Lib.scnWatch, d.name), dir: true, type: 'dir', inheritedSystem: '', inheritedPlayerCount: '', inheritedTags: [] })));
 
       const getDedupKey = s => (typeof window.getScenarioDedupKey === 'function')
         ? window.getScenarioDedupKey(s)
@@ -1389,192 +1675,212 @@
 
       let updated = 0, created = 0;
       const touchedIds = [];
-      for (const ent of entries) {
-        const rawBase = ent.dir ? path.basename(ent.p) : path.basename(ent.p, path.extname(ent.p));
-        if (ent.dir && isCatDir(rawBase)) continue;
-        const rawParent = path.basename(path.dirname(ent.p));
-        const parentName = (rawParent && rawParent !== path.parse(ent.p).root) ? rawParent : '';
-        const parsedTitle = (M && M.extractTitleAndSystem)
-          ? M.extractTitleAndSystem(rawBase, parentName)
-          : { title: ((dnd && dnd.cleanseTitle) ? dnd.cleanseTitle(rawBase) : '') || rawBase, system: '' };
-        const title = parsedTitle.title || rawBase;
-        const detectedSystem = ent.inheritedSystem || parsedTitle.system || '';
-        const detectedMeta = {
-          system: detectedSystem,
-          playerCount: ent.inheritedPlayerCount || '',
-          lostRate: ent.inheritedLostRate || '',
-          tags: Array.isArray(ent.inheritedTags) ? ent.inheritedTags : []
-        };
-        const entPathKey = getPathKey(ent.p);
-        const normKey = getDedupKey(title);
-        const titleHits = normKey ? (byTitle.get(normKey) || []) : [];
-        let sc = (entPathKey ? byPath.get(entPathKey) : null)
-          || titleHits.find(cand => !areIndependentPaths(getPathKey(cand.sourcePath), entPathKey))
-          || null;
-        const isNewSc = !sc;
-        if (!sc && typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) {
-          sc = {
-            id: typeof uid === 'function' ? uid() : M.newId(),
-            title,
+      const runWatchBody = async () => {
+        for (const ent of entries) {
+          const rawBase = ent.dir ? path.basename(ent.p) : path.basename(ent.p, path.extname(ent.p));
+          if (ent.dir && isCatDir(rawBase)) continue;
+          const rawParent = path.basename(path.dirname(ent.p));
+          const parentName = (rawParent && rawParent !== path.parse(ent.p).root) ? rawParent : '';
+          const parsedTitle = (M && M.extractTitleAndSystem)
+            ? M.extractTitleAndSystem(rawBase, parentName)
+            : { title: ((dnd && dnd.cleanseTitle) ? dnd.cleanseTitle(rawBase) : '') || rawBase, system: '' };
+          const title = parsedTitle.title || rawBase;
+          const detectedSystem = ent.inheritedSystem || parsedTitle.system || '';
+          const detectedMeta = {
             system: detectedSystem,
-            playerCount: detectedMeta.playerCount,
-            lostRate: detectedMeta.lostRate,
-            postedChannels: [],
-            postedInfo: {},
-            tags: [],
-            imageCategories: typeof DEFAULT_SCENARIO_CATS !== 'undefined' ? [...DEFAULT_SCENARIO_CATS] : [...M.STANDARD_SCENARIO_CATS],
-            sourcePath: ent.p
+            playerCount: ent.inheritedPlayerCount || parsedTitle.playerCount || '',
+            lostRate: ent.inheritedLostRate || '',
+            tags: Array.isArray(ent.inheritedTags) ? ent.inheritedTags : []
           };
-          appState.scenarios.push(sc);
-          if (entPathKey) byPath.set(entPathKey, sc);
-          if (normKey) addByTitle(normKey, sc);
-          created++;
-        }
-        if (!sc) continue;
-        if (!sc.sourcePath) sc.sourcePath = ent.p;
-        let scDirty = false;
-        if (typeof window.clearScenarioMojibakeFields === 'function' && window.clearScenarioMojibakeFields(sc)) {
-          scDirty = true;
-        }
-        if (A() && typeof A().cleanupScenarioAssets === 'function') {
-          const preClean = A().cleanupScenarioAssets(String(sc.id));
-          if (preClean && preClean.changed) scDirty = true;
-        }
-        if (dnd && typeof dnd.applyInheritedMeta === 'function') {
-          if (dnd.applyInheritedMeta(sc, detectedMeta)) scDirty = true;
-        } else if (detectedSystem && !String(sc.system || '').trim()) {
-          sc.system = detectedSystem;
-          scDirty = true;
-        }
-        const ignoredDocs = new Set((Array.isArray(sc.ignoredDocNames) ? sc.ignoredDocNames : []).map(normFileKey).filter(Boolean));
-        if (ent.dir && dnd && typeof dnd.scanFolder === 'function') {
-          const scan = dnd.scanFolder(ent.p, { skipStat: true });
-          const imgs = scan.items.filter(i => i.type === 'image');
-          const zips = scan.items.filter(i => i.type === 'zip');
-          const docItems = scan.items.filter(i => isDocNm(i.name, i.type) && !ignoredDocs.has(normFileKey(i.origName || i.name || baseOfPath(i.path))));
-          const nonDocItems = scan.items.filter(i => i && i.path && !isDocNm(i.name, i.type));
-          if (!sc.imageUrl) {
-            const cand = (dnd.pickTrailer ? dnd.pickTrailer(imgs) : null) || null;
-            if (cand && cand.path && typeof dataUrlFromPath === 'function') {
-              try {
-                const du = await dataUrlFromPath(cand.path, cand.name);
-                if (du) {
-                  if (dnd.setTrailerImage) dnd.setTrailerImage(sc, du, cand.name);
-                  else sc.imageUrl = du;
-                  scDirty = true;
-                }
-              } catch (_) { }
-            }
+          const entPathKey = getPathKey(ent.p);
+          const normKey = getDedupKey(title);
+          const titleHits = normKey ? (byTitle.get(normKey) || []) : [];
+          let sc = (entPathKey ? byPath.get(entPathKey) : null)
+            || titleHits.find(cand => !areIndependentPaths(getPathKey(cand.sourcePath), entPathKey))
+            || null;
+          const isNewSc = !sc;
+          if (!sc && typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) {
+            sc = {
+              id: typeof uid === 'function' ? uid() : M.newId(),
+              title,
+              system: detectedSystem,
+              playerCount: detectedMeta.playerCount,
+              lostRate: detectedMeta.lostRate,
+              postedChannels: [],
+              postedInfo: {},
+              tags: [],
+              imageCategories: typeof DEFAULT_SCENARIO_CATS !== 'undefined' ? [...DEFAULT_SCENARIO_CATS] : [...M.STANDARD_SCENARIO_CATS],
+              sourcePath: ent.p,
+              _detailHydrated: true
+            };
+            appState.scenarios.push(sc);
+            if (entPathKey) byPath.set(entPathKey, sc);
+            if (normKey) addByTitle(normKey, sc);
+            created++;
+          } else if (sc && sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+            await window.ensureScenarioHydrated(sc.id);
           }
-          if ((!sc.imageUrl && zips.length) && dnd.inspectZipsForScenario) {
-            const zInfo = await dnd.inspectZipsForScenario(zips, { needTrailer: !sc.imageUrl, fallbackFirstImage: false });
-            if (!sc.imageUrl && zInfo.trailerDataUrl) {
-              if (dnd.setTrailerImage) dnd.setTrailerImage(sc, zInfo.trailerDataUrl, zInfo.trailerName || 'trailer.png');
-              else sc.imageUrl = zInfo.trailerDataUrl;
-              scDirty = true;
-            }
+          if (!sc) continue;
+          if (!sc.sourcePath) sc.sourcePath = ent.p;
+          let scDirty = false;
+          if (typeof window.clearScenarioMojibakeFields === 'function') {
+            const mjRes = window.clearScenarioMojibakeFields(sc);
+            if (mjRes && mjRes.cleared) scDirty = true;
           }
-          if (docItems.length && dnd.upsertScenarioDocs) {
-            if (dnd.upsertScenarioDocs(sc, docItems)) scDirty = true;
+          if (A() && typeof A().cleanupScenarioAssets === 'function') {
+            const preClean = A().cleanupScenarioAssets(String(sc.id));
+            if (preClean && preClean.changed) scDirty = true;
           }
-          if (nonDocItems.length) {
-            const curProj = CCF.readProject ? CCF.readProject(String(sc.id)) : null;
-            const existingPaths = new Set(), existingByName = new Map();
-            ((curProj && curProj.refs) || []).forEach(r => {
-              if (!r) return;
-              if (r.path) existingPaths.add(normPathKey(r.path));
-              const fnk = normFileKey(r.origName || r.name || baseOfPath(r.path));
-              if (fnk && !existingByName.has(fnk)) existingByName.set(fnk, r);
-            });
-            const newItems = [];
-            nonDocItems.forEach(it => {
-              const pk = normPathKey(it.path);
-              const fnk = normFileKey(it.name);
-              if (existingPaths.has(pk)) return;
-              const nameHit = fnk ? existingByName.get(fnk) : null;
-              if (nameHit) {
-                if (!normStdCat(nameHit.category) && normStdCat(it.category)) {
-                  nameHit.category = normStdCat(it.category);
-                  scDirty = true;
-                }
-                return;
-              }
-              existingPaths.add(pk);
-              if (fnk) existingByName.set(fnk, it);
-              newItems.push(it);
-            });
-            if (newItems.length) {
-              const newZips = newItems.filter(it => it.type === 'zip' && !it.category);
-              if (newZips.length && dnd.inspectZipsForScenario) {
-                await dnd.inspectZipsForScenario(newZips, { needTrailer: false });
-              }
-              CCF.withProject(String(sc.id), proj => { const n = M.addRefs(proj, newItems); if (n) scDirty = true; });
-            }
+          if (dnd && typeof dnd.applyInheritedMeta === 'function') {
+            if (dnd.applyInheritedMeta(sc, detectedMeta)) scDirty = true;
+          } else if (detectedSystem && !String(sc.system || '').trim()) {
+            sc.system = detectedSystem;
+            scDirty = true;
           }
-        } else if (!ent.dir) {
-          if (isDocNm(ent.p, ent.type)) {
-            if (!ignoredDocs.has(normFileKey(path.basename(ent.p))) && dnd && dnd.upsertScenarioDocs) {
-              if (dnd.upsertScenarioDocs(sc, [{ name: path.basename(ent.p), path: ent.p, mtime: 0 }])) scDirty = true;
-            }
-          } else {
-            let zipCat = '';
-            if (ent.type === 'zip' && CCF.zip && CCF.zip.inspectDeep) {
-              const curProj0 = CCF.readProject ? CCF.readProject(String(sc.id)) : null;
-              const existing0 = new Set(((curProj0 && curProj0.refs) || []).map(r => r && normPathKey(r.path)));
-              if (!sc.imageUrl || !existing0.has(normPathKey(ent.p))) {
+          const ignoredDocs = new Set((Array.isArray(sc.ignoredDocNames) ? sc.ignoredDocNames : []).map(normFileKey).filter(Boolean));
+          if (ent.dir && (ipc || (dnd && typeof dnd.scanFolder === 'function'))) {
+            const scan = ipc ? await scanFolderAsync(ent.p, { skipStat: true }) : dnd.scanFolder(ent.p, { skipStat: true });
+            const imgs = scan.items.filter(i => i.type === 'image');
+            const zips = scan.items.filter(i => i.type === 'zip');
+            const docItems = scan.items.filter(i => isDocNm(i.name, i.type) && !ignoredDocs.has(normFileKey(i.origName || i.name || baseOfPath(i.path))));
+            const nonDocItems = scan.items.filter(i => i && i.path && !isDocNm(i.name, i.type));
+            if (!sc.imageUrl) {
+              const cand = (dnd.pickTrailer ? dnd.pickTrailer(imgs) : null) || null;
+              if (cand && cand.path && typeof dataUrlFromPath === 'function') {
                 try {
-                  const zInfo = await CCF.zip.inspectDeep(ent.p, { maxDepth: 2, toDataUrl: true, fallbackFirstImage: false });
-                  if (zInfo.isRoomZip) zipCat = 'ココフォリア部屋ZIP';
-                  else if (!sc.imageUrl && zInfo.trailerDataUrl) {
-                    if (dnd && dnd.setTrailerImage) dnd.setTrailerImage(sc, zInfo.trailerDataUrl, zInfo.trailerName || 'trailer.png');
-                    else sc.imageUrl = zInfo.trailerDataUrl;
+                  const du = await dataUrlFromPath(cand.path, cand.name);
+                  if (du) {
+                    if (dnd.setTrailerImage) dnd.setTrailerImage(sc, du, cand.name);
+                    else sc.imageUrl = du;
                     scDirty = true;
                   }
                 } catch (_) { }
               }
             }
-            const curProj = CCF.readProject ? CCF.readProject(String(sc.id)) : null;
-            const existing = new Set(((curProj && curProj.refs) || []).map(r => r && normPathKey(r.path)));
-            if (!existing.has(normPathKey(ent.p))) {
-              const tp = ent.type === 'zip' ? 'zip' : 'pdf';
-              if (tp !== 'pdf' || !ignoredDocs.has(normFileKey(path.basename(ent.p)))) {
-                CCF.withProject(String(sc.id), proj => { const n = M.addRefs(proj, [{ type: tp, name: path.basename(ent.p), path: ent.p, category: zipCat, mtime: 0 }]); if (n) scDirty = true; });
+            if ((!sc.imageUrl && zips.length) && dnd.inspectZipsForScenario) {
+              const zInfo = await dnd.inspectZipsForScenario(zips, { needTrailer: !sc.imageUrl, fallbackFirstImage: false });
+              if (!sc.imageUrl && zInfo.trailerDataUrl) {
+                if (dnd.setTrailerImage) dnd.setTrailerImage(sc, zInfo.trailerDataUrl, zInfo.trailerName || 'trailer.png');
+                else sc.imageUrl = zInfo.trailerDataUrl;
+                scDirty = true;
+              }
+            }
+            if (docItems.length && dnd.upsertScenarioDocs) {
+              if (dnd.upsertScenarioDocs(sc, docItems)) scDirty = true;
+            }
+            if (nonDocItems.length) {
+              const curProj = CCF.readProject ? CCF.readProject(String(sc.id)) : null;
+              const existingPaths = new Set(), existingByName = new Map();
+              ((curProj && curProj.refs) || []).forEach(r => {
+                if (!r) return;
+                if (r.path) existingPaths.add(normPathKey(r.path));
+                const fnk = normFileKey(r.origName || r.name || baseOfPath(r.path));
+                if (fnk && !existingByName.has(fnk)) existingByName.set(fnk, r);
+              });
+              const newItems = [];
+              nonDocItems.forEach(it => {
+                const pk = normPathKey(it.path);
+                const fnk = normFileKey(it.name);
+                if (existingPaths.has(pk)) return;
+                const nameHit = fnk ? existingByName.get(fnk) : null;
+                if (nameHit) {
+                  if (!normStdCat(nameHit.category) && normStdCat(it.category)) {
+                    nameHit.category = normStdCat(it.category);
+                    scDirty = true;
+                  }
+                  return;
+                }
+                existingPaths.add(pk);
+                if (fnk) existingByName.set(fnk, it);
+                newItems.push(it);
+              });
+              if (newItems.length) {
+                const newZips = newItems.filter(it => it.type === 'zip' && !it.category);
+                if (newZips.length && dnd.inspectZipsForScenario) {
+                  await dnd.inspectZipsForScenario(newZips, { needTrailer: false });
+                }
+                CCF.withProject(String(sc.id), proj => { const n = M.addRefs(proj, newItems); if (n) scDirty = true; });
+              }
+            }
+          } else if (!ent.dir) {
+            if (isDocNm(ent.p, ent.type)) {
+              if (!ignoredDocs.has(normFileKey(path.basename(ent.p))) && dnd && dnd.upsertScenarioDocs) {
+                if (dnd.upsertScenarioDocs(sc, [{ name: path.basename(ent.p), path: ent.p, mtime: 0 }])) scDirty = true;
+              }
+            } else {
+              let zipCat = '';
+              if (ent.type === 'zip' && CCF.zip && CCF.zip.inspectDeep) {
+                const curProj0 = CCF.readProject ? CCF.readProject(String(sc.id)) : null;
+                const existing0 = new Set(((curProj0 && curProj0.refs) || []).map(r => r && normPathKey(r.path)));
+                if (!sc.imageUrl || !existing0.has(normPathKey(ent.p))) {
+                  try {
+                    const zInfo = await CCF.zip.inspectDeep(ent.p, { maxDepth: 2, toDataUrl: true, fallbackFirstImage: false });
+                    if (zInfo.isRoomZip) zipCat = 'ココフォリア部屋ZIP';
+                    else if (!sc.imageUrl && zInfo.trailerDataUrl) {
+                      if (dnd && dnd.setTrailerImage) dnd.setTrailerImage(sc, zInfo.trailerDataUrl, zInfo.trailerName || 'trailer.png');
+                      else sc.imageUrl = zInfo.trailerDataUrl;
+                      scDirty = true;
+                    }
+                  } catch (_) { }
+                }
+              }
+              const curProj = CCF.readProject ? CCF.readProject(String(sc.id)) : null;
+              const existing = new Set(((curProj && curProj.refs) || []).map(r => r && normPathKey(r.path)));
+              if (!existing.has(normPathKey(ent.p))) {
+                const tp = ent.type === 'zip' ? 'zip' : 'pdf';
+                if (tp !== 'pdf' || !ignoredDocs.has(normFileKey(path.basename(ent.p)))) {
+                  CCF.withProject(String(sc.id), proj => { const n = M.addRefs(proj, [{ type: tp, name: path.basename(ent.p), path: ent.p, category: zipCat, mtime: 0 }]); if (n) scDirty = true; });
+                }
               }
             }
           }
+          if (A() && typeof A().cleanupScenarioAssets === 'function') {
+            const cleanRes = A().cleanupScenarioAssets(String(sc.id));
+            if (cleanRes && cleanRes.changed) scDirty = true;
+          }
+          if (typeof applyFlatToBlocks === 'function') applyFlatToBlocks(sc);
+          if (typeof syncDerivedTagsFromFields === 'function') {
+            if (syncDerivedTagsFromFields(sc)) scDirty = true;
+          } else if (detectedSystem) {
+            sc.tags = Array.isArray(sc.tags) ? sc.tags : [];
+            if (!sc.tags.includes(detectedSystem)) { sc.tags.push(detectedSystem); scDirty = true; }
+          }
+          if (isNewSc || scDirty) {
+            if (typeof window.computeScenarioUsedAssetIds === 'function') {
+              sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+            }
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+            touchedIds.push(sc.id);
+          }
+          if (!isNewSc && scDirty) updated++;
         }
-        if (A() && typeof A().cleanupScenarioAssets === 'function') {
-          const cleanRes = A().cleanupScenarioAssets(String(sc.id));
-          if (cleanRes && cleanRes.changed) scDirty = true;
+        if (typeof window.runSilentScenarioAutoCleanup === 'function') {
+          const autoFixed = await window.runSilentScenarioAutoCleanup();
+          if (autoFixed > 0) updated += autoFixed;
         }
-        if (typeof applyFlatToBlocks === 'function') applyFlatToBlocks(sc);
-        if (typeof syncDerivedTagsFromFields === 'function') {
-          if (syncDerivedTagsFromFields(sc)) scDirty = true;
-        } else if (detectedSystem) {
-          sc.tags = Array.isArray(sc.tags) ? sc.tags : [];
-          if (!sc.tags.includes(detectedSystem)) { sc.tags.push(detectedSystem); scDirty = true; }
+        if (A() && typeof A().cleanupAllScenarioAssets === 'function') {
+          A().cleanupAllScenarioAssets({ silentProjectCleanup: true });
         }
-        if (isNewSc || scDirty) touchedIds.push(sc.id);
-        if (!isNewSc && scDirty) updated++;
-      }
-      if (typeof window.runSilentScenarioAutoCleanup === 'function') {
-        const autoFixed = window.runSilentScenarioAutoCleanup();
-        if (autoFixed > 0) updated += autoFixed;
-      }
-      if (A() && typeof A().cleanupAllScenarioAssets === 'function') {
-        A().cleanupAllScenarioAssets({ silentProjectCleanup: true });
-      }
-      if ((created || updated) && typeof window.cleanupOrphanProjectFiles === 'function') {
-        try { window.cleanupOrphanProjectFiles(); } catch (_) { }
-      }
-      if (A() && A().invalidateUnified) A().invalidateUnified(null, true);
-      if (typeof window.primeScenarioSigs === 'function' && touchedIds.length) {
-        window.primeScenarioSigs(touchedIds);
+        if ((created || updated) && typeof window.cleanupOrphanProjectFiles === 'function') {
+          try { window.cleanupOrphanProjectFiles(); } catch (_) { }
+        }
+        if (A() && A().invalidateUnified) A().invalidateUnified(null, true);
+        if (A() && A().invalidateUsage) A().invalidateUsage();
+        if (typeof window.primeScenarioSigs === 'function' && touchedIds.length) {
+          window.primeScenarioSigs(touchedIds);
+        }
+        if (created || updated || manual) {
+          markSelfSave(2500);
+          if (typeof window.resetDBViewCache === 'function') window.resetDBViewCache();
+          try { if (typeof saveState === 'function') saveState(false, { skipDetailEdited: true }); } catch (_) { }
+        }
+      };
+      if (typeof window.runInSaveBatch === 'function') {
+        await window.runInSaveBatch(runWatchBody, { skipDetailEdited: true, skipRefresh: true });
+      } else {
+        await runWatchBody();
       }
       if (created || updated || manual) {
-        markSelfSave(2500);
-        if (typeof window.resetDBViewCache === 'function') window.resetDBViewCache();
-        try { if (typeof saveState === 'function') saveState(false, { skipDetailEdited: true }); } catch (_) { }
         try { if (typeof populateScenarioDBSelect === 'function') populateScenarioDBSelect(); } catch (_) { }
         try { if (typeof renderDBView === 'function') renderDBView(true); } catch (_) { }
         try { if (typeof renderSidebarTags === 'function') renderSidebarTags(); } catch (_) { }
@@ -1604,48 +1910,79 @@
   }
   function setScenarioWatchRoot(p, opts) {
     if (!p) return;
-    if (IS_ELECTRON) {
+    if (IS_ELECTRON && !getIpc() && typeof fs !== 'undefined' && fs) {
       try { if (!fs.statSync(p).isDirectory()) return say('フォルダを選んでください'); } catch (_) { return say('⚠️ フォルダを開けません'); }
     }
-    Lib.scnWatch = p;
-    saveWatchFoldersToState(!!(opts && opts.skipSave));
-    if (scnWatcher) { try { scnWatcher.close(); } catch (_) { } scnWatcher = null; }
-    if (IS_ELECTRON) {
-      try {
-        scnWatcher = fs.watch(p, { recursive: true }, (_ev, fname) => {
-          if (isSyncingScn || isSyncingLib || Date.now() < ignoreWatchUntil) return;
-          if (shouldIgnoreWatchPath(fname)) return;
-          clearTimeout(scnWatchTimer);
-          const runScnWatch = () => {
-            scnWatchTimer = null;
+    const applyWatchRoot = () => {
+      Lib.scnWatch = p;
+      saveWatchFoldersToState(!!(opts && opts.skipSave));
+      if (scnWatcher) { try { scnWatcher.close(); } catch (_) { } scnWatcher = null; }
+      if (IS_ELECTRON) {
+        try {
+          scnWatcher = fs.watch(p, { recursive: true }, (_ev, fname) => {
             if (isSyncingScn || isSyncingLib || Date.now() < ignoreWatchUntil) return;
-            if (isCloudSyncBusy()) {
-              deferUntilCloudIdle(() => {
-                if (!scnWatchTimer) scnWatchTimer = setTimeout(runScnWatch, 1000);
-              }, 1500);
-              return;
-            }
-            syncScenarioWatch(false);
-          };
-          scnWatchTimer = setTimeout(runScnWatch, 1800);
-        });
-      } catch (_) { }
+            if (shouldIgnoreWatchPath(fname)) return;
+            clearTimeout(scnWatchTimer);
+            const runScnWatch = () => {
+              scnWatchTimer = null;
+              if (isSyncingScn || isSyncingLib || Date.now() < ignoreWatchUntil) return;
+              if (isCloudSyncBusy()) {
+                deferUntilCloudIdle(() => {
+                  if (!scnWatchTimer) scnWatchTimer = setTimeout(runScnWatch, 1000);
+                }, 1500);
+                return;
+              }
+              if (A() && A().invalidateUnified) A().invalidateUnified(null, true);
+              syncScenarioWatch(false);
+            };
+            scnWatchTimer = setTimeout(runScnWatch, 1800);
+          });
+        } catch (_) { }
+      }
+      if (!(opts && opts.skipSync)) syncScenarioWatch(true);
+    };
+    if (IS_ELECTRON && getIpc() && typeof fs !== 'undefined' && fs && fs.promises && fs.promises.stat) {
+      Lib.scnWatch = p;
+      void fs.promises.stat(p).then(st => {
+        if (!st.isDirectory()) {
+          if (Lib.scnWatch === p) Lib.scnWatch = '';
+          return say('フォルダを選んでください');
+        }
+        applyWatchRoot();
+      }).catch(() => {
+        if (Lib.scnWatch === p) Lib.scnWatch = '';
+        if (!(opts && opts.skipSave)) say('⚠️ フォルダを開けません');
+      });
+      return;
     }
-    if (!(opts && opts.skipSync)) syncScenarioWatch(true);
+    applyWatchRoot();
   }
 
   function setRoot(p) {
     if (!p) return;
+    const applyRoot = () => {
+      Lib.root = p; Lib.cache.clear(); Lib.open = new Set([p]); Lib.scan = null; Lib.lastScan = null; Lib.tagsDone = false;
+      saveWatchFoldersToState();
+      if (IS_ELECTRON) {
+        startWatch();
+        setTimeout(async () => { await scanFilesAsync(); notifyCommon(); }, 30);
+      }
+      render();
+    };
+    if (IS_ELECTRON && getIpc() && typeof fs !== 'undefined' && fs && fs.promises && fs.promises.stat) {
+      void fs.promises.stat(p).then(st => {
+        if (!st.isDirectory()) return say('フォルダを選んでください');
+        applyRoot();
+      }).catch(e => {
+        if (typeof logSoft === 'function') logSoft('setRootStat', e);
+        say('⚠️ フォルダを開けません');
+      });
+      return;
+    }
     if (IS_ELECTRON) {
       try { if (!fs.statSync(p).isDirectory()) return say('フォルダを選んでください'); } catch (e) { if (typeof logSoft === 'function') logSoft('setRootStat', e); return say('⚠️ フォルダを開けません'); }
     }
-    Lib.root = p; Lib.cache.clear(); Lib.open = new Set([p]); Lib.scan = null; Lib.lastScan = null; Lib.tagsDone = false;
-    saveWatchFoldersToState();
-    if (IS_ELECTRON) {
-      startWatch();
-      setTimeout(async () => { await scanFilesAsync(); notifyCommon(); }, 30);
-    }
-    render();
+    applyRoot();
   }
   let deferredBootStarted = false;
   function startDeferredWatchAndScan() {
@@ -1657,15 +1994,24 @@
         deferUntilCloudIdle(runDeferredScan, 1500);
         return;
       }
+      const ipc = getIpc();
+      const checkTargets = [];
+      if (Lib.scnWatch && !scnWatcher) checkTargets.push(Lib.scnWatch);
+      if (Lib.root) checkTargets.push(Lib.root);
+      let exMap = null;
+      if (ipc && checkTargets.length) {
+        try { exMap = await ipc.invoke('taku:paths-exists-batch', checkTargets); } catch (_) { exMap = null; }
+      }
       if (Lib.scnWatch && !scnWatcher) {
         try {
-          await fs.promises.access(Lib.scnWatch);
-          setScenarioWatchRoot(Lib.scnWatch, { skipSync: true, skipSave: true });
+          const ok = exMap ? !!exMap[Lib.scnWatch] : (await fs.promises.access(Lib.scnWatch).then(() => true, () => false));
+          if (ok) setScenarioWatchRoot(Lib.scnWatch, { skipSync: true, skipSave: true });
         } catch (_) { }
       }
       if (Lib.root) {
         try {
-          await fs.promises.access(Lib.root);
+          const ok = exMap ? !!exMap[Lib.root] : (await fs.promises.access(Lib.root).then(() => true, () => false));
+          if (!ok) return;
           if (!watcher) startWatch();
           if (!Lib.scan) {
             if (isCloudSyncBusy()) {
@@ -1699,7 +2045,13 @@
 
     if (sp && sp !== Lib.scnWatch) {
       if (opts && opts.deferWatch) Lib.scnWatch = sp;
-      else if (!IS_ELECTRON || fs.existsSync(sp)) setScenarioWatchRoot(sp, { skipSync: true, skipSave: true });
+      else if (!IS_ELECTRON) setScenarioWatchRoot(sp, { skipSync: true, skipSave: true });
+      else if (getIpc()) {
+        Lib.scnWatch = sp;
+        void getIpc().invoke('taku:paths-exists-batch', [sp]).then(ex => {
+          if (ex && ex[sp] && Lib.scnWatch === sp) setScenarioWatchRoot(sp, { skipSync: true, skipSave: true });
+        }).catch(() => { });
+      } else if (fs.existsSync(sp)) setScenarioWatchRoot(sp, { skipSync: true, skipSave: true });
       else Lib.scnWatch = sp;
     }
     if (p && p !== Lib.root) {
@@ -1798,15 +2150,16 @@
         if (!Array.isArray(r) || !r.length) return 0;
         const imgs = [], skipped = [];
         const mimeOf = ext => ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', svg: 'image/svg+xml' }[ext] || 'image/png');
-        r.forEach(fp => {
+        for (const fp of r) {
           const nm = path.basename(fp);
-          if (!KINDS.img.test(nm)) { skipped.push(nm); return; }
+          if (!KINDS.img.test(nm)) { skipped.push(nm); continue; }
           try {
             const ext = path.extname(nm).replace('.', '').toLowerCase();
-            const b64 = fs.readFileSync(fp).toString('base64');
+            const buf = (fs.promises && fs.promises.readFile) ? await fs.promises.readFile(fp) : fs.readFileSync(fp);
+            const b64 = buf.toString('base64');
             imgs.push({ name: nm, dataUrl: `data:${mimeOf(ext)};base64,${b64}` });
           } catch (_) { }
-        });
+        }
         const added = addImagesToCommonGallery(imgs, folder);
         if (added) say(`🌍 ${added}件の画像をマイライブラリへ追加しました`);
         if (skipped.length) say('ℹ️ 画像以外のファイルは「📌 このシナリオの素材」または監視フォルダへ追加してください');
@@ -1889,8 +2242,6 @@
         try { localStorage.setItem(ASSETS_VIEW_KEY, Lib.viewMode); } catch (_) { }
         return render();
       }
-      if (k === 'loadmore') return appendListMore();
-      if (k === 'fmore') return appendFolderMore(t.dataset.folder || NONE);
       if (k === 'foldertoggle') {
         const fk = t.dataset.folder || NONE;
         if (Lib.refOpen.has(fk)) Lib.refOpen.delete(fk); else Lib.refOpen.add(fk);
@@ -1986,7 +2337,7 @@
       Lib.q = e.target.value;
       clearTimeout(qTimer);
       if (Lib.q.trim() && IS_ELECTRON) ensureTags();
-      renderAssetListOnly();
+      renderAssetListOnly({ resetScroll: true });
     });
     body.addEventListener('input', e => {
       if (e.target.matches('[data-lib-taginp]')) {
@@ -1999,7 +2350,7 @@
       clearTimeout(qTimer);
       qTimer = setTimeout(() => {
         if (Lib.q.trim() && IS_ELECTRON) ensureTags();
-        renderAssetListOnly();
+        renderAssetListOnly({ resetScroll: true });
       }, 120);
     });
     body.addEventListener('keydown', e => {
@@ -2025,7 +2376,10 @@
           const fps = [...e.dataTransfer.files].map(f => typeof filePathOf === 'function' ? filePathOf(f) : f.path).filter(Boolean);
           if (!fps.length) return;
           if (Lib.source === 'common') {
-            try { if (fs.statSync(fps[0]).isDirectory()) setRoot(fps[0]); else say('監視フォルダを設定するにはフォルダをドロップしてください'); } catch (er) { if (typeof logSoft === 'function') logSoft('dropRoot', er); say('⚠️ フォルダを開けません'); }
+            try {
+              const st = (fs.promises && fs.promises.stat) ? await fs.promises.stat(fps[0]) : fs.statSync(fps[0]);
+              if (st.isDirectory()) setRoot(fps[0]); else say('監視フォルダを設定するにはフォルダをドロップしてください');
+            } catch (er) { if (typeof logSoft === 'function') logSoft('dropRoot', er); say('⚠️ フォルダを開けません'); }
           } else if (A()) {
             A().addPaths(S.key, fps, cat);
           }
@@ -2042,7 +2396,16 @@
       }
     });
   }
-  CCF.library = { init() { wire(); restore({ deferWatch: true }); startDeferredWatchAndScan(); }, restore, setRoot, clearRoot, unwatchRoot, pick, pickScenarioWatch, setScenarioWatchRoot, clearScenarioWatch, syncScenarioWatch, getScenarioWatchRoot: () => Lib.scnWatch, ensureAudioTags, markSelfSave, setSyncing: v => { isSyncingScn = !!v; if (!v) markSelfSave(2000); }, isSyncing: () => isSyncingLib || isSyncingScn, render, addAssets, syncAll: m => window.CommonAssets ? window.CommonAssets.sync(m) : null, clearSelection, playToggle, isPlaying: p => audioKey === p, state: Lib, readDir, toggleZip };
+  CCF.library = { init() { wire(); restore({ deferWatch: true }); startDeferredWatchAndScan(); }, restore, setRoot, clearRoot, unwatchRoot, pick, pickScenarioWatch, setScenarioWatchRoot, clearScenarioWatch, syncScenarioWatch, discoverScenarioEntriesAsync, scanFolderAsync, getScenarioWatchRoot: () => Lib.scnWatch, ensureAudioTags, markSelfSave, setSyncing: v => { isSyncingScn = !!v; if (!v) markSelfSave(2000); }, isSyncing: () => isSyncingLib || isSyncingScn, render, addAssets, syncAll: m => window.CommonAssets ? window.CommonAssets.sync(m) : null, clearSelection, playToggle, isPlaying: p => audioKey === p, state: Lib, readDir, toggleZip };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('ccf-audio-tags-updated', () => {
+      invalidateCommonCache();
+      if (CCF.S && CCF.S.view === 'assets') renderAssetListOnly();
+    });
+    window.addEventListener('ccf-local-scan-updated', () => {
+      if (CCF.S && CCF.S.view === 'assets' && Lib.source === 'scenario') renderAssetListOnly();
+    });
+  }
   const onBootReady = () => {
     restore({ deferWatch: true });
     if (typeof renderGalleryAll === 'function') { try { renderGalleryAll(); } catch (_) { } }
@@ -2053,8 +2416,257 @@
     else if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onBootReady);
     else onBootReady();
   }
+  function installFastUsageLookup() {
+    const a = A();
+    if (!a || a._fastUsageInstalled) return;
+    const origInvalidate = typeof a.invalidateUsage === 'function' ? a.invalidateUsage.bind(a) : null;
+    const normP = p => String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').trim().toLowerCase();
+    let fastEpoch = 0;
+    let fastCache = null;
+
+    const buildIndex = () => {
+      const scList = (typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios : [];
+      const imgList = (typeof appState !== 'undefined' && Array.isArray(appState.imageAssets)) ? appState.imageAssets : [];
+      const sig = `${window.__usedAssetLookupVer || 0}|${fastEpoch}|${scList.length}|${imgList.length}|${Lib.scan && Lib.scan.items ? Lib.scan.items.length : 0}|${Lib.webRefs ? Lib.webRefs.length : 0}`;
+      if (fastCache && fastCache.sig === sig) return fastCache;
+
+      const commonItems = typeof a.getUnifiedItems === 'function' ? a.getUnifiedItems('common') : [];
+      const commonById = new Map();
+      const commonByPath = new Map();
+      for (let i = 0; i < commonItems.length; i++) {
+        const ci = commonItems[i];
+        if (!ci || !ci.uid) continue;
+        commonById.set(String(ci.uid), ci);
+        if (ci.rawId != null && ci.rawId !== '') {
+          const rid = String(ci.rawId);
+          if (!commonById.has(rid)) commonById.set(rid, ci);
+        }
+        if (ci.path) {
+          const pk = normP(ci.path);
+          if (pk) {
+            let arr = commonByPath.get(pk);
+            if (!arr) { arr = []; commonByPath.set(pk, arr); }
+            arr.push(ci);
+          }
+        }
+      }
+
+      const byCommonUid = new Map();
+      const byScenarioCommon = new Map();
+      const byPath = new Map();
+      const scById = new Map();
+      const scByTitle = new Map();
+      const scns = [];
+      const seenHit = new Set();
+      const seenPath = new Set();
+
+      for (let i = 0; i < scList.length; i++) {
+        const sc = scList[i];
+        if (!sc || sc.id == null) continue;
+        const sid = String(sc.id), ttl = sc.title || '無題';
+        scns.push({ id: sid, title: ttl });
+        scById.set(sid, { id: sid, title: ttl });
+        const nt = String(ttl).normalize('NFKC').trim().toLowerCase();
+        if (nt && !scByTitle.has(nt)) scByTitle.set(nt, { id: sid, title: ttl });
+      }
+
+      const recordHit = (ci, sid, sTitle, room, place) => {
+        if (!ci || !ci.uid || !sid) return;
+        const roomLbl = String(room || '').trim();
+        const placeLbl = String(place || '').trim();
+        const detail = (roomLbl && placeLbl && roomLbl !== placeLbl)
+          ? `${roomLbl}（${placeLbl}）`
+          : (placeLbl || roomLbl || '使用中');
+        const hSig = `${ci.uid}|${sid}|${detail}`;
+        if (seenHit.has(hSig)) return;
+        seenHit.add(hSig);
+        const entry = { id: sid, scenarioId: sid, title: sTitle || '無題', room: roomLbl, place: placeLbl, detail };
+        let listU = byCommonUid.get(ci.uid);
+        if (!listU) { listU = []; byCommonUid.set(ci.uid, listU); }
+        listU.push(entry);
+
+        let scMap = byScenarioCommon.get(sid);
+        if (!scMap) { scMap = new Map(); byScenarioCommon.set(sid, scMap); }
+        let rec = scMap.get(ci.uid);
+        if (!rec) { rec = { item: ci, usages: [] }; scMap.set(ci.uid, rec); }
+        rec.usages.push(entry);
+      };
+
+      const recordPath = (pk, sid, sTitle, room) => {
+        if (!pk || !sid) return;
+        const pSig = `${sid}|${room}|${pk}`;
+        if (seenPath.has(pSig)) return;
+        seenPath.add(pSig);
+        let arr = byPath.get(pk);
+        if (!arr) { arr = []; byPath.set(pk, arr); }
+        arr.push({ id: sid, title: sTitle || '無題', room: room || '使用中' });
+      };
+
+      for (let i = 0; i < commonItems.length; i++) {
+        const ci = commonItems[i];
+        if (!ci) continue;
+        const usedArr = Array.isArray(ci.usedIn) ? ci.usedIn : (ci.raw && Array.isArray(ci.raw.usedIn) ? ci.raw.usedIn : []);
+        for (let j = 0; j < usedArr.length; j++) {
+          const u = usedArr[j];
+          if (!u) continue;
+          let sid = '', ttl = '', place = '登録履歴';
+          if (typeof u === 'string' || typeof u === 'number') {
+            const s = String(u);
+            const hit = scById.get(s) || scByTitle.get(s.normalize('NFKC').trim().toLowerCase());
+            if (hit) { sid = hit.id; ttl = hit.title; }
+          } else if (typeof u === 'object') {
+            const rawId = u.scenarioId != null ? String(u.scenarioId) : (u.id != null ? String(u.id) : '');
+            const rawTitle = String(u.title || u.scenarioTitle || u.name || '').trim();
+            const hit = (rawId && scById.get(rawId)) || (rawTitle && scByTitle.get(rawTitle.normalize('NFKC').trim().toLowerCase()));
+            if (hit) { sid = hit.id; ttl = hit.title; }
+            else if (rawId && rawTitle) { sid = rawId; ttl = rawTitle; }
+            if (u.place || u.room) place = String(u.place || u.room);
+          }
+          if (sid) recordHit(ci, sid, ttl, 'マイライブラリ連携', place);
+        }
+      }
+
+      // O(1)軽量インデックス集計：未ロードシナリオの部屋本文は一切開かず sc.usedAssetIds のみを参照する
+      for (let i = 0; i < scList.length; i++) {
+        const sc = scList[i];
+        if (!sc || sc.id == null) continue;
+        const sid = String(sc.id), ttl = sc.title || '無題';
+        if (!Array.isArray(sc.usedAssetIds) && sc._detailHydrated !== false && typeof window.computeScenarioUsedAssetIds === 'function') {
+          sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+        }
+        const usedIds = Array.isArray(sc.usedAssetIds) ? sc.usedAssetIds : null;
+        if (!usedIds || !usedIds.length) continue;
+        for (let j = 0; j < usedIds.length; j++) {
+          const refKey = String(usedIds[j] || '');
+          if (!refKey) continue;
+          if (refKey.startsWith('path:')) {
+            const pk = refKey.slice(5);
+            recordPath(pk, sid, ttl, '部屋／登録素材');
+            const hits = commonByPath.get(pk);
+            if (hits) {
+              for (let k = 0; k < hits.length; k++) recordHit(hits[k], sid, ttl, 'シナリオ／部屋', '使用中');
+            }
+          } else {
+            const ci = commonById.get(refKey) || commonById.get('cimg:' + refKey);
+            if (ci) recordHit(ci, sid, ttl, 'シナリオ／部屋', '使用中');
+          }
+        }
+      }
+
+      fastCache = { sig, byCommonUid, byScenarioCommon, byPath, scns, scnList: null };
+      return fastCache;
+    };
+
+    const fastUsageByCommonItem = itemOrUid => {
+      if (!itemOrUid) return [];
+      const idx = buildIndex();
+      if (typeof itemOrUid === 'string') return idx.byCommonUid.get(itemOrUid) || [];
+      if (itemOrUid.uid && idx.byCommonUid.has(itemOrUid.uid)) return idx.byCommonUid.get(itemOrUid.uid) || [];
+      if (itemOrUid.path) {
+        return (idx.byPath.get(normP(itemOrUid.path)) || []).map(x => ({
+          id: x.id, scenarioId: x.id, title: x.title, room: x.room, place: '', detail: x.room
+        }));
+      }
+      return [];
+    };
+
+    const fastScenariosUsingCommonAssets = () => {
+      const idx = buildIndex();
+      if (idx.scnList) return idx.scnList;
+      const out = [];
+      idx.scns.forEach(s => {
+        const m = idx.byScenarioCommon.get(s.id);
+        if (m && m.size > 0) {
+          out.push({
+            id: s.id,
+            title: s.title,
+            count: m.size,
+            itemUids: new Set(m.keys()),
+            items: [...m.values()]
+          });
+        }
+      });
+      out.sort((x, y) => y.count - x.count || x.title.localeCompare(y.title, 'ja', { numeric: true }));
+      idx.scnList = out;
+      return out;
+    };
+
+    const fastCommonAssetsUsedByScenario = scenarioId => {
+      const sid = String(scenarioId || '');
+      if (!sid) return [];
+      const m = buildIndex().byScenarioCommon.get(sid);
+      return m ? [...m.values()] : [];
+    };
+
+    const fastUsageList = pOrItem => {
+      if (!pOrItem) return [];
+      if (typeof pOrItem === 'object') {
+        if (pOrItem.uid && (String(pOrItem.uid).startsWith('cimg:') || String(pOrItem.uid).startsWith('lib:'))) {
+          return fastUsageByCommonItem(pOrItem);
+        }
+        return pOrItem.path ? (buildIndex().byPath.get(normP(pOrItem.path)) || []) : [];
+      }
+      const s = String(pOrItem);
+      if (s.startsWith('cimg:') || s.startsWith('lib:')) return fastUsageByCommonItem(s);
+      return buildIndex().byPath.get(normP(s)) || [];
+    };
+
+    const fastUsageBadge = itemOrPath => {
+      if (!itemOrPath) return '';
+      let key = '', list = [];
+      if (typeof itemOrPath === 'object') {
+        const u = String(itemOrPath.uid || '');
+        const isCommon = u.startsWith('cimg:') || u.startsWith('lib:');
+        if (isCommon) { key = u; list = fastUsageByCommonItem(itemOrPath); }
+        else if (itemOrPath.path && KINDS.audio.test(itemOrPath.path)) { key = itemOrPath.path; list = fastUsageList(itemOrPath.path); }
+        else return '';
+      } else {
+        const s = String(itemOrPath);
+        if (s.startsWith('cimg:') || s.startsWith('lib:')) { key = s; list = fastUsageByCommonItem(s); }
+        else if (KINDS.audio.test(s)) { key = s; list = fastUsageList(s); }
+        else return '';
+      }
+      const n = new Set(list.map(x => x.id)).size;
+      const tip = n ? list.map(x => `${x.title} / ${x.detail || x.room}`).join('\n') : 'どのシナリオ・部屋でも未使用';
+      return `<span class="ccf-usage${n ? '' : ' none'}" data-usage="${esc(key)}" title="${esc(tip)}">📚 ${n}</span>`;
+    };
+
+    a.usageByCommonItem = fastUsageByCommonItem;
+    a.scenariosUsingCommonAssets = fastScenariosUsingCommonAssets;
+    a.commonAssetsUsedByScenario = fastCommonAssetsUsedByScenario;
+    a.usageList = fastUsageList;
+    a.usageBadge = fastUsageBadge;
+    a.invalidateUsage = () => {
+      fastEpoch++;
+      fastCache = null;
+      if (origInvalidate) origInvalidate();
+    };
+    let fastPop = null;
+    const closeFastPop = () => { if (fastPop) { fastPop.remove(); fastPop = null; } };
+    document.addEventListener('click', e => {
+      const u = e.target.closest && e.target.closest('[data-usage]');
+      if (u) {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        closeFastPop();
+        document.querySelectorAll('.ccf-usage-pop').forEach(el => el.remove());
+        const l = fastUsageList(u.dataset.usage);
+        fastPop = document.createElement('div');
+        fastPop.className = 'ccf-usage-pop';
+        fastPop.innerHTML = `<b>📚 使用シナリオ／部屋</b>` + (l.length ? l.map(x => `<div>${esc(x.title)} / ${esc(x.detail || x.room)}</div>`).join('') : '<div class="ccf-muted">未使用です</div>');
+        document.body.appendChild(fastPop);
+        const r = u.getBoundingClientRect();
+        fastPop.style.left = Math.max(8, Math.min(window.innerWidth - fastPop.offsetWidth - 8, r.left)) + 'px';
+        fastPop.style.top = Math.max(8, Math.min(window.innerHeight - fastPop.offsetHeight - 8, r.bottom + 4)) + 'px';
+      } else if (!(e.target.closest && e.target.closest('.ccf-usage-pop'))) {
+        closeFastPop();
+      }
+    }, true);
+    a._fastUsageInstalled = true;
+  }
   function hookImageCleanupOnAssetCleanup() {
     const a = A();
+    installFastUsageLookup();
     if (!a || typeof a.cleanupAllScenarioAssets !== 'function' || a.cleanupAllScenarioAssets._imgWrapped) return;
     const orig = a.cleanupAllScenarioAssets;
     const wrapped = function (opts) {

@@ -447,7 +447,16 @@
   }
 
   function subItemsHtml(b) {   // 公開情報側：共通のサブ項目UI（subItemsEditorHtml）に、公開情報用の操作属性を渡す
-    return subItemsEditorHtml(b.subItems, (k, i) => k === 'add' ? `data-ba="sub-add" data-bid="${b.id}"` : k === 'del' ? `data-ba="sub-del" data-bid="${b.id}" data-i="${i}"` : `data-bi="sub-${k}" data-bid="${b.id}" data-i="${i}"`);
+    return subItemsEditorHtml(b.subItems, (k, i) => {
+      if (k === 'add' || k === 'add-split' || k === 'add-img') return `data-ba="sub-${k}" data-bid="${b.id}"`;
+      if (k === 'del' || k === 'up' || k === 'down' || k === 'ins-text' || k === 'ins-split' || k === 'ins-img') return `data-ba="sub-${k}" data-bid="${b.id}" data-i="${i}"`;
+      if (k === 'img-pick') return `data-ba="sub-pick" data-bid="${b.id}" data-i="${i}"`;
+      if (k === 'img-clear') return `data-ba="sub-img-clear" data-bid="${b.id}" data-i="${i}"`;
+      if (k === 'img-gallery') return `data-ba="sub-gallery" data-bid="${b.id}" data-i="${i}"`;
+      if (k === 'img-file') return `id="subFileInput_${b.id}_${i}" data-bc="sub-file" data-bid="${b.id}" data-i="${i}"`;
+      if (k === 'img-url') return `data-bi="sub-url" data-bid="${b.id}" data-i="${i}"`;
+      return `data-bi="sub-${k}" data-bid="${b.id}" data-i="${i}"`;
+    });
   }
   function renderBlockUI() {
     blockOrder = blockOrder.filter(b => b && typeof b === 'object'); blockOrder.forEach(b => sanitizeBlock(b)); tagSummaryFields(blockOrder);
@@ -509,7 +518,9 @@
           </div>`;
       }
       else {
-        const isCollapsed = b.collapsed !== false; const hasVal = b.val && b.val.trim() !== '';
+        const isCollapsed = b.collapsed !== false;
+        const hasSubVal = Array.isArray(b.subItems) && b.subItems.some(s => s && ((isSubImage(s) && (s.file || (s.previewUrl && String(s.previewUrl).trim()))) || (!isSubSplit(s) && !isSubImage(s) && ((s.title && s.title.trim()) || (s.val && s.val.trim())))));
+        const hasVal = (b.val && b.val.trim() !== '') || hasSubVal;
         let badge = b.sectionType === 'standalone' ? `<span class="type-badge standalone">📑 独立</span>` : `<span class="type-badge header">🔗 基本情報</span>`;
         let valBadge = hasVal ? `<span class="type-badge has-val">🟢 入力あり</span>` : '';
         let inp = b.type === 'textarea' ? `<div class="fmt-toolbar"><button type="button" class="fmt-btn" data-ba="fmt" data-fb="**" data-fa="**" data-bid="${b.id}"><b>B</b> 太字</button><button type="button" class="fmt-btn" data-ba="fmt" data-fb="||" data-fa="||" data-bid="${b.id}">👁️ スポイラー</button><button type="button" class="fmt-btn" data-ba="fmt" data-fb="&gt; " data-fa="" data-bid="${b.id}">💬 引用</button></div><textarea id="${b.id}" data-bi="val" data-bid="${b.id}">${escapeHTML(b.val)}</textarea>` : `<input type="${b.type}" id="${b.id}" value="${escapeHTML(b.val)}" data-bi="val" data-bid="${b.id}" placeholder="${escapeHTML(b.label)}">`;
@@ -536,13 +547,36 @@
   const blockIdx = id => blockOrder.findIndex(b => b.id === id);
   function addSummaryItem(i) { blockOrder[i].items.push({ keyName: '新規項目', val: '' }); renderBlockUI(); renderPreview(); }
   function deleteSummaryItem(bi, ii) { blockOrder[bi].items.splice(ii, 1); renderBlockUI(); renderPreview(); }
-  const dz = e => (e.target.closest && e.target.closest('[data-ba="pick"]')) || e.currentTarget;   // 委譲されたイベントでも、対象のドロップゾーンを取る
+  const dz = e => (e.target.closest && e.target.closest('[data-ba="pick"],[data-ba="sub-pick"]')) || e.currentTarget;   // 委譲されたイベントでも、対象のドロップゾーンを取る
   function handleDragOver(e) { e.preventDefault(); e.stopPropagation(); dz(e).classList.add('dragover'); }
   function handleDragLeave(e) { e.preventDefault(); e.stopPropagation(); dz(e).classList.remove('dragover'); }
   function handleContainerDragOver(e) { if (dragFrom !== null) return; e.preventDefault(); e.currentTarget.classList.add('sortable-container-drop-active'); }
   function handleContainerDragLeave(e) { e.currentTarget.classList.remove('sortable-container-drop-active'); }
-  function handleContainerDrop(e) { if (dragFrom !== null) return; if (e.target.closest && e.target.closest('[data-ba="pick"]')) return;   // 画像ブロック上のドロップは、その画像ブロック側で処理済み
+  function handleContainerDrop(e) { if (dragFrom !== null) return; if (e.target.closest && e.target.closest('[data-ba="pick"],[data-ba="sub-pick"]')) return;   // 画像ブロック・サブ項目画像上のドロップは、各ドロップゾーン側で処理済み
     e.preventDefault(); e.currentTarget.classList.remove('sortable-container-drop-active'); if (e.dataTransfer.files) processMultipleImageFiles(e.dataTransfer.files, -1); }
+
+  async function processSubItemImageFiles(files, blockId, subIdx) {
+    if (!files || files.length === 0) return;
+    const imageFiles = Array.from(files).filter(f => f.type.startsWith('image/'));
+    if (imageFiles.length === 0) return;
+    for (let i = 0; i < imageFiles.length; i++) {
+      const url = await compressImage(imageFiles[i], 1280, 1280, 0.8);
+      const tb = blockOrder.find(x => x.id === blockId);
+      if (!tb) break;
+      const subs = (tb.subItems = tb.subItems || []);
+      if (i === 0 && subs[subIdx] && isSubImage(subs[subIdx])) {
+        revokeFileUrl(subs[subIdx].file);
+        subs[subIdx].file = imageFiles[i];
+        subs[subIdx].previewUrl = url;
+      } else {
+        const insPos = Math.min(subs.length, Math.max(0, subIdx + i));
+        subs.splice(insPos, 0, newSubImage(url, imageFiles[i]));
+      }
+    }
+    renderBlockUI(); renderPreview();
+  }
+  function handleSubFileDrop(e, blockId, subIdx) { e.preventDefault(); e.stopPropagation(); dz(e).classList.remove('dragover'); if (e.dataTransfer.files) processSubItemImageFiles(e.dataTransfer.files, blockId, subIdx); }
+  function handleSubFileSelect(e, blockId, subIdx) { if (e.target.files) processSubItemImageFiles(e.target.files, blockId, subIdx); }
 
   async function processMultipleImageFiles(files, tIdx = -1) {
     const tId = (tIdx >= 0 && blockOrder[tIdx]) ? blockOrder[tIdx].id : null;   // 対象ブロックはIDで保持
@@ -562,7 +596,7 @@
   function toggleBlockCollapse(idx) { blockOrder[idx].collapsed = !blockOrder[idx].collapsed; renderBlockUI(); }
   function updateBlockValue(idx, val) { blockOrder[idx].val = val; renderPreview(); }
   function moveBlock(idx, dir) { if (!moveItem(blockOrder, idx, dir)) return; renderBlockUI(); renderPreview(); }
-  function deleteCustomBlock(idx) { revokeFileUrl(blockOrder[idx] && blockOrder[idx].file); blockOrder.splice(idx, 1); renderBlockUI(); renderPreview(); }
+  function deleteCustomBlock(idx) { const b = blockOrder[idx]; revokeFileUrl(b && b.file); if (b && Array.isArray(b.subItems)) b.subItems.forEach(s => revokeFileUrl(s && s.file)); blockOrder.splice(idx, 1); renderBlockUI(); renderPreview(); }
   function insertFmt(id, b, a = '') { const el = document.getElementById(id); if (!el) return; fmtSelection(el, b, a); const idx = blockOrder.findIndex(x => x.id === id); if (idx !== -1) blockOrder[idx].val = el.value; renderPreview(); }
 
   // 項目ブロック1つ分の出力：見出し → 本文（装飾スタイルに沿う）→ サブ項目（サブタイトル行は引用の外／通常文字か太字、本文は引用）
@@ -589,16 +623,49 @@
     if (style === 'none') return lines.join('\n');
     return lines.map(l => l ? cfg.quote + l : cfg.quote + '\u200B').join('\n');   // 空行は見えない文字を入れて引用を途切れさせない
   }
-  function formatItemSection(title, val, subs, style, cfg) {
+  function buildItemSegments(title, val, subs, style, cfg) {
     const t = (title || '').trim(); style = style || 'default';
     const mainLines = (val && val.trim()) ? val.split('\n') : [];
-    const subList = (subs || []).filter(s => (s.title && s.title.trim()) || (s.val && s.val.trim()));
-    if (!mainLines.length && !subList.length) return '';
     const body = lines => decorBody(lines, style, cfg), head = decorHead(t, style, cfg);
-    const parts = [];
-    if (mainLines.length) parts.push(body(mainLines));
-    subList.forEach(s => { const st = (s.title || '').trim(), line = st ? (s.style === 'bold' ? `**${st}**` : st) : '', sb = (s.val && s.val.trim()) ? body(s.val.split('\n')) : ''; parts.push([line, sb].filter(Boolean).join('\n')); });
-    return (head ? head + '\n' : '') + parts.join('\n\n');
+    const list = Array.isArray(subs) ? subs : [];
+    const segs = [];
+    let curParts = [], headUsed = false;
+    if (mainLines.length) curParts.push(body(mainLines));
+    const flushText = (forceHeadOnly = false) => {
+      if (curParts.length) {
+        const prefix = (!headUsed && head) ? head + '\n' : '';
+        headUsed = true;
+        segs.push({ kind: 'text', text: prefix + curParts.join('\n\n') });
+        curParts = [];
+      } else if (forceHeadOnly && !headUsed && head) {
+        headUsed = true;
+        segs.push({ kind: 'text', text: head });
+      }
+    };
+    list.forEach(s => {
+      if (!s || typeof s !== 'object') return;
+      if (isSubSplit(s)) {
+        flushText(false);
+        segs.push({ kind: 'split' });
+      } else if (isSubImage(s)) {
+        if (s.file || (s.previewUrl && String(s.previewUrl).trim())) {
+          flushText(true);
+          segs.push({ kind: 'image', file: s.file || null, url: String(s.previewUrl || '').trim() });
+        }
+      } else {
+        const st = (s.title || '').trim();
+        const sv = (s.val && s.val.trim()) ? s.val : '';
+        if (!st && !sv) return;
+        const line = st ? (typeof formatSubTitle === 'function' ? formatSubTitle(st, s.style) : `__${st}__`) : '';
+        const sb = sv ? body(sv.split('\n')) : '';
+        curParts.push([line, sb].filter(Boolean).join('\n'));
+      }
+    });
+    flushText(false);
+    return segs;
+  }
+  function formatItemSection(title, val, subs, style, cfg) {
+    return buildItemSegments(title, val, subs, style, cfg).filter(x => x.kind === 'text').map(x => x.text).join('\n\n');
   }
   function buildPostData() {
     const noImage = document.getElementById('noImageMode')?.checked;
@@ -606,6 +673,7 @@
 
     let chunks = [{ textParts: [], images: [] }];
     let chunkIdx = 0;
+    let subImagePending = false;   // サブ項目画像が現在チャンクに入った後、次のテキストで並び順を保つため自動分割する
 
     let topTextParts = [];
     const topShopUrl = safeUrl(document.getElementById('topShopUrl').value);
@@ -638,7 +706,7 @@
 
     blockOrder.forEach(b => {
       if (b.type === 'split') {
-        chunkIdx++; chunks[chunkIdx] = { textParts: [], images: [] }; return;
+        chunkIdx++; chunks[chunkIdx] = { textParts: [], images: [] }; subImagePending = false; return;
       }
       
       let blockTitle = ((b.keyName !== undefined && b.keyName !== null) ? b.keyName : (b.label || '')).trim();
@@ -672,10 +740,29 @@
         }
         return; 
       } else {
-        const sec2 = formatItemSection(blockTitle, b.val, b.subItems, b.decorStyle, cfg); if (sec2) chunks[chunkIdx].textParts.push(sec2); return;
+        const segs = buildItemSegments(blockTitle, b.val, b.subItems, b.decorStyle, cfg);
+        segs.forEach(seg => {
+          if (seg.kind === 'split') {
+            chunkIdx++; chunks[chunkIdx] = { textParts: [], images: [] }; subImagePending = false;
+          } else if (seg.kind === 'image') {
+            if (!noImage) {
+              chunks[chunkIdx].images.push({ file: seg.file, url: seg.url });
+              subImagePending = true;
+            }
+          } else if (seg.kind === 'text' && seg.text) {
+            if (subImagePending && chunks[chunkIdx].images.length > 0) {
+              chunkIdx++; chunks[chunkIdx] = { textParts: [], images: [] }; subImagePending = false;
+            }
+            chunks[chunkIdx].textParts.push(seg.text);
+          }
+        });
+        return;
       }
 
       if (contentLines.length > 0) {
+        if (subImagePending && chunks[chunkIdx].images.length > 0) {
+          chunkIdx++; chunks[chunkIdx] = { textParts: [], images: [] }; subImagePending = false;
+        }
         const style = b.decorStyle || 'default';
         const sec = (hasTitle ? decorHead(blockTitle, style, cfg) + '\n' : '') + decorBody(contentLines, style, cfg);
         chunks[chunkIdx].textParts.push(sec);
@@ -685,9 +772,69 @@
     return chunks.map(c => ({ text: c.textParts.join('\n\n\n').trim(), images: c.images }));
   }
 
-  let _rp = null;
-  function renderPreview() { scheduleDraftSave(); if (_rp) return; _rp = requestAnimationFrame(() => { _rp = null; renderPreviewNow(); }); }
-  function renderPreviewNow() {
+  let _rpTimer = null;
+  let _pubPreviewDirty = false;
+  window.__postFormComposing = false;
+
+  (function wirePostImeTracking() {
+    const inPostEditor = target => !!(target && target.closest && target.closest('#postTab'));
+    document.addEventListener('compositionstart', e => {
+      if (inPostEditor(e.target)) window.__postFormComposing = true;
+    }, true);
+    document.addEventListener('compositionend', e => {
+      if (!inPostEditor(e.target)) return;
+      window.__postFormComposing = false;
+      if (typeof activeHO !== 'undefined' && activeHO >= 0) {
+        if (typeof renderHoPreview === 'function') renderHoPreview();
+      } else {
+        renderPreview();
+      }
+    }, true);
+  })();
+
+  function isPublicPreviewActive() {
+    const bodyTab = document.body ? document.body.dataset.activeTab : '';
+    const postTab = document.getElementById('postTab');
+    const tabActive = bodyTab === 'postTab' || !!(postTab && postTab.classList.contains('active'));
+    if (!tabActive) return false;
+    if (typeof activeHO !== 'undefined' && activeHO >= 0) return false;
+    const pvPanel = document.getElementById('previewAccPanel');
+    if (pvPanel && pvPanel.classList.contains('is-collapsed')) return false;
+    return true;
+  }
+
+  function renderPreview(opts) {
+    scheduleDraftSave();
+    if (opts && opts.immediate) {
+      if (_rpTimer) { clearTimeout(_rpTimer); _rpTimer = null; }
+      renderPreviewNow({ force: !!(opts && opts.force) });
+      return;
+    }
+    if (window.__postFormComposing) {
+      _pubPreviewDirty = true;
+      return;
+    }
+    if (!isPublicPreviewActive()) {
+      _pubPreviewDirty = true;
+      if (_rpTimer) { clearTimeout(_rpTimer); _rpTimer = null; }
+      if (typeof activeHO !== 'undefined' && activeHO >= 0 && typeof renderHoPreview === 'function') {
+        renderHoPreview();
+      }
+      return;
+    }
+    if (_rpTimer) clearTimeout(_rpTimer);
+    _rpTimer = setTimeout(() => {
+      _rpTimer = null;
+      renderPreviewNow();
+    }, 150);
+  }
+
+  function renderPreviewNow(opts) {
+    if (!(opts && opts.force) && !isPublicPreviewActive()) {
+      _pubPreviewDirty = true;
+      return;
+    }
+    _pubPreviewDirty = false;
     const title = document.getElementById('title').value || "スレッドタイトル";
     const botName = document.getElementById('botName').value || "概要投稿Bot";
     const botAvatarSrc = appState.botAvatarData || "https://cdn.discordapp.com/embed/avatars/0.png";
@@ -732,6 +879,12 @@
     counter.innerText = `文字数推定: ${counterTexts.join(' / ')} (※Discord制限目安: 1投稿2000字)`; 
     counter.className = isWarning ? "char-counter warning" : "char-counter";
   }
+
+  window.flushPublicPreviewIfDirty = function () {
+    if (!_pubPreviewDirty || !isPublicPreviewActive()) return;
+    if (_rpTimer) { clearTimeout(_rpTimer); _rpTimer = null; }
+    renderPreviewNow({ force: true });
+  };
 
   function saveFormatConfig() {
     ['h1','subPre','subPost','simpleH1','simpleList','fancyH1','fancyList'].forEach(k => {
@@ -847,6 +1000,7 @@
       m1[0] * m2[4] + m1[2] * m2[5] + m1[4], m1[1] * m2[4] + m1[3] * m2[5] + m1[5]
     ];
 
+    const TEXT_DOC_CHUNK_CHARS = 25000;
     const viewerState = {
       wired: false,
       scenarioId: null,
@@ -873,6 +1027,7 @@
       textContent: '',
       textEnc: 'UTF-8',
       textZoom: 1.0,
+      textVisibleChars: TEXT_DOC_CHUNK_CHARS,
       // Search state
       searchQuery: '',
       searchHits: [],
@@ -945,6 +1100,10 @@
         rightPane.classList.toggle('dv-collapsed', !!dvCol);
       }
 
+      if (!nextCollapsed && isPreview) {
+        if (typeof window.flushActivePostPreview === 'function') window.flushActivePostPreview();
+        else if (typeof window.flushPublicPreviewIfDirty === 'function') window.flushPublicPreviewIfDirty();
+      }
       if (!nextCollapsed && !isPreview && viewerState.mode === 'pdf') {
         setTimeout(() => {
           if (viewerState.pdfFitMode) fitPdfWidth();
@@ -1563,13 +1722,16 @@
         viewerState.pdfDoc = null;
       }
       viewerState.textContent = '';
+      viewerState.textVisibleChars = TEXT_DOC_CHUNK_CHARS;
       viewerState.searchHits = [];
       viewerState.searchIdx = -1;
       const pagesEl = $('postDocPages');
       const textWrap = $('postDocTextWrap');
       const textBody = $('postDocTextBody');
+      const textMore = $('postDocTextMoreWrap');
       if (pagesEl) { pagesEl.innerHTML = ''; pagesEl.hidden = true; }
       if (textBody) textBody.innerHTML = '';
+      if (textMore) { textMore.innerHTML = ''; textMore.hidden = true; }
       if (textWrap) textWrap.hidden = true;
     }
 
@@ -1717,13 +1879,10 @@
           viewerState.textContent = decoded.text || '';
           viewerState.textEnc = decoded.enc || 'UTF-8';
           viewerState.textZoom = 1.0;
+          viewerState.textVisibleChars = TEXT_DOC_CHUNK_CHARS;
 
           const textWrap = $('postDocTextWrap');
-          const textHead = $('postDocTextHead');
           if (textWrap) textWrap.hidden = false;
-          if (textHead) {
-            textHead.textContent = `📃 ${dispName} （文字コード: ${viewerState.textEnc} / ${viewerState.textContent.length.toLocaleString()}文字）`;
-          }
           if (badge) badge.textContent = `${dispName} [${viewerState.textEnc}]`;
           renderTextDocBody();
           const vp = $('postDocViewport');
@@ -2178,33 +2337,88 @@
       setViewerZoom((vpEl.clientWidth - 24) / baseW, true);
     }
 
-    // ---- 7. TXT / MD / HTML 表示とキーワード検索ハイライト ----
+    // ---- 7. TXT / MD / HTML 表示とキーワード検索ハイライト（25,000文字チャンク展開） ----
+
+    function ensureTextMoreWrap() {
+      let wrap = $('postDocTextMoreWrap');
+      if (wrap) return wrap;
+      const textWrap = $('postDocTextWrap');
+      if (!textWrap) return null;
+      wrap = document.createElement('div');
+      wrap.id = 'postDocTextMoreWrap';
+      wrap.className = 'post-doc-text-more-wrap';
+      wrap.hidden = true;
+      textWrap.appendChild(wrap);
+      return wrap;
+    }
+
+    function expandTextDocToCover(endCharIdx) {
+      const totalLen = (viewerState.textContent || '').length;
+      const curLimit = Math.max(TEXT_DOC_CHUNK_CHARS, viewerState.textVisibleChars || TEXT_DOC_CHUNK_CHARS);
+      if (endCharIdx <= curLimit || curLimit >= totalLen) return false;
+      viewerState.textVisibleChars = Math.min(totalLen, Math.ceil((endCharIdx + 1000) / TEXT_DOC_CHUNK_CHARS) * TEXT_DOC_CHUNK_CHARS);
+      return true;
+    }
+
+    function updateTextDocHead(shownLen, totalLen) {
+      const textHead = $('postDocTextHead');
+      if (!textHead) return;
+      const name = viewerState.activeName || '資料';
+      const partialNote = shownLen < totalLen ? `・先頭 ${shownLen.toLocaleString()}文字を表示中` : '';
+      textHead.textContent = `📃 ${name} （文字コード: ${viewerState.textEnc} / ${totalLen.toLocaleString()}文字${partialNote}）`;
+    }
+
     function renderTextDocBody() {
       const body = $('postDocTextBody');
       if (!body) return;
       body.style.fontSize = `${Math.round(13.5 * viewerState.textZoom)}px`;
-      const src = viewerState.textContent || '';
+      const fullSrc = viewerState.textContent || '';
+      const totalLen = fullSrc.length;
+      const limit = Math.min(totalLen, Math.max(TEXT_DOC_CHUNK_CHARS, viewerState.textVisibleChars || TEXT_DOC_CHUNK_CHARS));
+      const src = limit < totalLen ? fullSrc.slice(0, limit) : fullSrc;
+      const remaining = totalLen - src.length;
+      updateTextDocHead(src.length, totalLen);
+
       const q = viewerState.searchQuery.trim();
       if (!q) {
         body.textContent = src;
-        return;
+      } else {
+        const qLow = q.toLowerCase();
+        const srcLow = src.toLowerCase();
+        let html = '';
+        let from = 0;
+        let hitIdx = 0;
+        let at;
+        while ((at = srcLow.indexOf(qLow, from)) >= 0 && hitIdx < 1000) {
+          if (at > from) html += escapeHTML(src.slice(from, at));
+          const matched = src.slice(at, at + q.length);
+          const isCur = hitIdx === viewerState.searchIdx;
+          html += `<mark class="post-doc-mark${isCur ? ' is-current' : ''}" data-doc-hit="${hitIdx}">${escapeHTML(matched)}</mark>`;
+          from = at + Math.max(1, q.length);
+          hitIdx++;
+        }
+        if (from < src.length) html += escapeHTML(src.slice(from));
+        body.innerHTML = html;
       }
-      const qLow = q.toLowerCase();
-      const srcLow = src.toLowerCase();
-      let html = '';
-      let from = 0;
-      let hitIdx = 0;
-      let at;
-      while ((at = srcLow.indexOf(qLow, from)) >= 0 && hitIdx < 1000) {
-        if (at > from) html += escapeHTML(src.slice(from, at));
-        const matched = src.slice(at, at + q.length);
-        const isCur = hitIdx === viewerState.searchIdx;
-        html += `<mark class="post-doc-mark${isCur ? ' is-current' : ''}" data-doc-hit="${hitIdx}">${escapeHTML(matched)}</mark>`;
-        from = at + Math.max(1, q.length);
-        hitIdx++;
+
+      const moreWrap = ensureTextMoreWrap();
+      if (moreWrap) {
+        if (remaining > 0) {
+          const step = Math.min(TEXT_DOC_CHUNK_CHARS, remaining);
+          moreWrap.hidden = false;
+          moreWrap.innerHTML = `<button type="button" class="btn btn-secondary post-doc-text-more-btn" id="postDocTextMoreBtn">さらに${step.toLocaleString()}文字を表示（残り${remaining.toLocaleString()}文字）</button>`;
+          const btn = $('postDocTextMoreBtn');
+          if (btn) {
+            btn.onclick = () => {
+              viewerState.textVisibleChars = Math.min(totalLen, limit + TEXT_DOC_CHUNK_CHARS);
+              renderTextDocBody();
+            };
+          }
+        } else {
+          moreWrap.innerHTML = '';
+          moreWrap.hidden = true;
+        }
       }
-      if (from < src.length) html += escapeHTML(src.slice(from));
-      body.innerHTML = html;
     }
 
     // ---- 8. キーワード検索（PDF & TXT共通） ----
@@ -2263,6 +2477,10 @@
           from = at + Math.max(1, q.length);
         }
         viewerState.searchIdx = viewerState.searchHits.length ? 0 : -1;
+        if (viewerState.searchIdx >= 0) {
+          const firstHit = viewerState.searchHits[viewerState.searchIdx];
+          if (firstHit) expandTextDocToCover(firstHit.index + firstHit.length);
+        }
         renderTextDocBody();
         updateViewerControlsUI();
         if (viewerState.searchIdx >= 0) focusCurrentSearchHit();
@@ -2316,6 +2534,10 @@
     function focusCurrentSearchHit() {
       if (viewerState.searchIdx < 0 || !viewerState.searchHits.length) return;
       if (viewerState.mode === 'text') {
+        const hit = viewerState.searchHits[viewerState.searchIdx];
+        if (hit && expandTextDocToCover(hit.index + hit.length)) {
+          renderTextDocBody();
+        }
         const body = $('postDocTextBody');
         if (!body) return;
         body.querySelectorAll('.post-doc-mark.is-current').forEach(el => el.classList.remove('is-current'));

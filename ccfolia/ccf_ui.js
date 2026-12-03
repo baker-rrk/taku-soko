@@ -57,14 +57,39 @@
       return stem ? (list.find(d => d && d.text && normDocTextStem(d.name) === stem) || null) : null;
     } catch (_) { return null; }
   }
+  const pathExistsFast = (p, defaultVal) => {
+    if (!p || !IS_ELECTRON) return false;
+    if (CCF.assets && typeof CCF.assets.pathExistsCached === 'function') {
+      return CCF.assets.pathExistsCached(p, defaultVal !== undefined ? { defaultVal } : undefined);
+    }
+    if (ipc) return defaultVal !== undefined ? !!defaultVal : true;
+    try { return !!(fs && fs.existsSync(p)); } catch (_) { return false; }
+  };
+  async function pathExistsAsync(p) {
+    if (!p || !IS_ELECTRON) return false;
+    if (CCF.assets && typeof CCF.assets.primePathExistsBatch === 'function') {
+      const m = await CCF.assets.primePathExistsBatch([p]);
+      return !!(m && m[p]);
+    }
+    if (ipc) {
+      try {
+        const m = await ipc.invoke('taku:paths-exists-batch', [p]);
+        return !!(m && m[p]);
+      } catch (_) { return false; }
+    }
+    if (fs && fs.promises && fs.promises.access) {
+      try { await fs.promises.access(p); return true; } catch (_) { return false; }
+    }
+    try { return !!(fs && fs.existsSync(p)); } catch (_) { return false; }
+  }
   const canOpenLocalOrCloudDoc = p => {
     if (!p || isDocTextRef(p)) return false;
     const canCloud = !!(window.CloudSync && CloudSync.canDownloadFromCloud && CloudSync.canDownloadFromCloud());
-    const hasLocalResolved = () => !!(IS_ELECTRON && fs && CCF.assets && typeof CCF.assets.resolveScenarioLocalDocPath === 'function' && CCF.assets.resolveScenarioLocalDocPath(S && S.key, p));
+    const hasLocalResolved = () => !!(IS_ELECTRON && CCF.assets && typeof CCF.assets.resolveScenarioLocalDocPath === 'function' && CCF.assets.resolveScenarioLocalDocPath(S && S.key, p));
     if (isMissingDocRef(p)) return hasLocalResolved() || canCloud;
     if (isCloudRef(p)) return canCloud || !!(window.CloudSync && CloudSync.isAssetRefLocallyCachedSync && CloudSync.isAssetRefLocallyCachedSync(p)) || hasLocalResolved();
     if (isAssetRef(p)) return !window.WebBridge || WebBridge.hasAssetSync(p) || canCloud;
-    return !!(IS_ELECTRON && fs && (fs.existsSync(p) || hasLocalResolved() || canCloud));
+    return !!(IS_ELECTRON && (pathExistsFast(p, true) || hasLocalResolved() || canCloud));
   };
   const canOpenDocPath = p => !!(canOpenLocalOrCloudDoc(p) || findDocTextForPath(p));
   CCF.safeKey = safeKey; CCF.APP_DIR = APP_DIR;
@@ -89,6 +114,9 @@
   function getRoomContainer(k) {
     k = k || '_default';
     const sc = scenarioObj(k);
+    if (sc && sc._detailHydrated === false && typeof window !== 'undefined' && typeof window.ensureScenarioHydratedSync === 'function') {
+      window.ensureScenarioHydratedSync(sc.id);
+    }
     if (sc && Array.isArray(sc.ccfRooms) && sc.ccfRooms.length) {
       return hydrateRoomContainer(M.sanitizeRoomContainer({
         version: 2,
@@ -148,16 +176,48 @@
     roomContainerCache.delete(String(k));
     const sc = scenarioObj(k);
     if (sc) {
-      sc.ccfRooms = container.rooms;
-      sc.ccfActiveRoomId = container.activeRoomId;
-      if (!pdfPosOnly && typeof saveState === 'function') saveState();
+      if (sc._detailHydrated === false && typeof window !== 'undefined' && typeof window.ensureScenarioHydratedSync === 'function') {
+        window.ensureScenarioHydratedSync(sc.id);
+      }
+      if (sc._detailHydrated === false && typeof window !== 'undefined' && typeof window.ensureScenarioHydrated === 'function') {
+        // Web版で未ロードだった場合は先に個別詳細を復元してから部屋データを合成保存する
+        const roomsSnap = container.rooms;
+        const activeSnap = container.activeRoomId;
+        void window.ensureScenarioHydrated(sc.id).then(() => {
+          sc.ccfRooms = roomsSnap;
+          sc.ccfActiveRoomId = activeSnap;
+          if (String(k) === String(S.key)) S.rooms = sc.ccfRooms;
+          if (typeof window.computeScenarioUsedAssetIds === 'function') {
+            sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+          }
+          if (!pdfPosOnly && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+          window.__usedAssetLookupVer = (window.__usedAssetLookupVer || 0) + 1;
+          if (!pdfPosOnly && typeof saveState === 'function') saveState();
+        });
+      } else {
+        sc.ccfRooms = container.rooms;
+        sc.ccfActiveRoomId = container.activeRoomId;
+        if (!pdfPosOnly) {
+          if (typeof window !== 'undefined' && typeof window.computeScenarioUsedAssetIds === 'function') {
+            sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+          }
+          if (typeof window !== 'undefined' && typeof window.markScenarioDirty === 'function') {
+            window.markScenarioDirty(sc.id);
+          }
+          if (typeof window !== 'undefined') window.__usedAssetLookupVer = (window.__usedAssetLookupVer || 0) + 1;
+          if (typeof saveState === 'function') saveState();
+        }
+      }
     } else if (k === '_default' && typeof appState !== 'undefined') {
       appState.unlinkedCcfRooms = container.rooms;
       appState.unlinkedCcfActiveRoomId = container.activeRoomId;
-      if (!pdfPosOnly && typeof saveState === 'function') saveState();
+      if (!pdfPosOnly) {
+        if (typeof window !== 'undefined') window.__usedAssetLookupVer = (window.__usedAssetLookupVer || 0) + 1;
+        if (typeof saveState === 'function') saveState();
+      }
     }
     if (String(k) === String(S.key)) {
-      S.rooms = container.rooms;
+      S.rooms = (sc && Array.isArray(sc.ccfRooms)) ? sc.ccfRooms : container.rooms;
       if (container.activeRoomId && S.rooms.some(r => r.id === container.activeRoomId)) {
         S.roomId = container.activeRoomId;
       }
@@ -642,15 +702,15 @@
       if (!s) return false;
       return UNSUPPORTED_DOC_RE.test(s) || UNSUPPORTED_DOC_RE.test(baseName(s));
     });
-    const exists = p => { try { return !!(fs && fs.existsSync(p)); } catch (e) { return false; } };
+    const exists = (p, defVal) => pathExistsFast(p, defVal);
     const isZipViewRef = p => /^zipview:\/\//i.test(String(p || ''));
     const isLocalP = p => !!p && !isCloudRef(p) && !isAssetRef(p) && !isZipViewRef(p) && !isDocTextRef(p) && !isMissingDocRef(p);
-    const isRealLocalP = p => isLocalP(p) && IS_ELECTRON && exists(p);
+    const isRealLocalP = p => isLocalP(p) && IS_ELECTRON && exists(p, false);
     const resolveLocalFallback = (candPath, candName) => {
-      if (!(IS_ELECTRON && fs && CCF.assets && typeof CCF.assets.resolveScenarioLocalDocPath === 'function')) return '';
+      if (!(IS_ELECTRON && CCF.assets && typeof CCF.assets.resolveScenarioLocalDocPath === 'function')) return '';
       const hit = (candName ? CCF.assets.resolveScenarioLocalDocPath(S.key, candName) : '')
         || (candPath ? CCF.assets.resolveScenarioLocalDocPath(S.key, candPath) : '');
-      return (hit && exists(hit)) ? hit : '';
+      return (hit && exists(hit, false)) ? hit : '';
     };
     const pathRank = p => {
       if (!p) return 0;
@@ -734,9 +794,9 @@
       if (!nm || !DOCRE.test(nm)) return;
       let addedLocal = false;
       if (IS_ELECTRON && path && DATA_ROOT && d.rel) {
-        try { const abs = path.resolve(DATA_ROOT, d.rel); if (exists(abs)) { add(abs, nm); addedLocal = true; } } catch (e) { if (typeof logSoft === 'function') logSoft('docListDocs', e); }
+        try { const abs = path.resolve(DATA_ROOT, d.rel); if (exists(abs, false)) { add(abs, nm); addedLocal = true; } } catch (e) { if (typeof logSoft === 'function') logSoft('docListDocs', e); }
       }
-      if (!addedLocal && d.path && isLocalP(d.path) && exists(d.path)) { add(d.path, nm); addedLocal = true; }
+      if (!addedLocal && d.path && isLocalP(d.path) && exists(d.path, false)) { add(d.path, nm); addedLocal = true; }
       if (!addedLocal) {
         const localHit = resolveLocalFallback(d.path || d.ref || d.rel || '', nm);
         if (localHit) { add(localHit, nm); addedLocal = true; }
@@ -745,7 +805,13 @@
       if (!addedLocal && d.cloudSha) add(`cloud-asset://${d.cloudSha}/${encodeURIComponent(nm)}`, nm);
       if (!addedLocal && d.path) add(d.path, nm);
     });
-    if (IS_ELECTRON && path && DATA_ROOT && sc && sc.id) scanDir(path.join(DATA_ROOT, 'scenarios', safeKey(sc.id)), 6, false);
+    const useAsyncLocalMap = !!(IS_ELECTRON && ipc && CCF.assets && typeof CCF.assets.getScenarioLocalFileMap === 'function');
+    const cachedLocalMap = (useAsyncLocalMap && sc) ? CCF.assets.getScenarioLocalFileMap(S.key, sc) : null;
+    if (cachedLocalMap && Array.isArray(cachedLocalMap.docFiles) && cachedLocalMap.docFiles.length) {
+      cachedLocalMap.docFiles.forEach(df => { if (df && df.path) add(df.path, df.name); });
+    } else if (!useAsyncLocalMap && IS_ELECTRON && path && DATA_ROOT && sc && sc.id) {
+      scanDir(path.join(DATA_ROOT, 'scenarios', safeKey(sc.id)), 6, false);
+    }
     const docLike = it => it && !isUnsupportedWordDoc(it.origName, it.name, it.path, it.ref, it.value) && (it.type === 'pdf' || it.type === 'doc' || DOCRE.test(it.origName || it.name || it.path || ''));
     const addRef = r => {
       if (!r || isUnsupportedWordDoc(r.origName, r.name, r.path)) return;
@@ -798,7 +864,7 @@
       const curHit = !isRealLocalP(curP) ? resolveLocalFallback(curP, baseName(curP)) : '';
       add(curHit || curP);
     }
-    if (IS_ELECTRON && sc && sc.sourcePath && exists(sc.sourcePath)) {
+    if (!useAsyncLocalMap && IS_ELECTRON && sc && sc.sourcePath && exists(sc.sourcePath, false)) {
       try {
         const st = fs.statSync(sc.sourcePath);
         if (st.isFile() && DOCRE.test(sc.sourcePath)) add(sc.sourcePath, path.basename(sc.sourcePath));
@@ -1006,8 +1072,8 @@
     if (isAssetRef(p)) {
       return !!(window.WebBridge && typeof WebBridge.hasAssetSync === 'function' && !WebBridge.hasAssetSync(p));
     }
-    if (IS_ELECTRON && fs) {
-      try { return !fs.existsSync(p); } catch (_) { return true; }
+    if (IS_ELECTRON) {
+      return !pathExistsFast(p, true);
     }
     return false;
   }
@@ -1018,6 +1084,14 @@
     if (cloudCacheTimer) { clearTimeout(cloudCacheTimer); cloudCacheTimer = null; }
     invalidateDocListCache();
     S.key = key || '_default';
+    if (S.key !== '_default' && typeof window !== 'undefined' && typeof window.ensureScenarioHydrated === 'function') {
+      try {
+        await window.ensureScenarioHydrated(S.key);
+        if (switchSeq !== openPdfSeq) return;
+        roomContainerCache.delete(String(S.key));
+        invalidateDocListCache();
+      } catch (e) { if (typeof logSoft === 'function') logSoft('ccf.switchProject.hydrate', e); }
+    }
     const targetSc = scenarioObj(S.key);
     if (targetSc && typeof window !== 'undefined' && typeof window.ensureScenarioCloudBlobs === 'function') {
       const hasCloudBlob = (targetSc.docTexts && !Array.isArray(targetSc.docTexts) && targetSc.docTexts.__cloudBlob)
@@ -1062,7 +1136,7 @@
     const pdfZoom = S.proj.pdf && S.proj.pdf.zoom;
     let usedFallback = false;
     const canCloudSwitch = !!(window.CloudSync && CloudSync.canDownloadFromCloud && CloudSync.canDownloadFromCloud());
-    const isRealLocalSwitch = p => !!(p && !isCloudRef(p) && !isAssetRef(p) && !/^zipview:\/\//i.test(String(p)) && !isDocTextRef(p) && !isMissingDocRef(p) && IS_ELECTRON && fs && fs.existsSync(p));
+    const isRealLocalSwitch = p => !!(p && !isCloudRef(p) && !isAssetRef(p) && !/^zipview:\/\//i.test(String(p)) && !isDocTextRef(p) && !isMissingDocRef(p) && IS_ELECTRON && pathExistsFast(p, true));
     const rankSwitchPath = p => {
       if (!p) return 0;
       if (isRealLocalSwitch(p) || isAssetRef(p) || /^zipview:\/\//i.test(String(p))) return 4;
@@ -1132,7 +1206,7 @@
             ? Promise.resolve()
             : (isAssetRef(pdfPath) && window.WebBridge
               ? WebBridge.hasAsset(pdfPath).then(ok => ok ? Promise.resolve() : Promise.reject())
-              : (IS_ELECTRON && fs ? (fs.promises ? fs.promises.access(pdfPath) : (fs.existsSync(pdfPath) ? Promise.resolve() : Promise.reject())) : Promise.reject()));
+              : (IS_ELECTRON ? pathExistsAsync(pdfPath).then(ok => ok ? Promise.resolve() : Promise.reject()) : Promise.reject()));
           check.then(() => {
             if (S.key === expectKey && S.roomId === expectRoom && S.proj.pdf && S.proj.pdf.path === pdfPath) {
               triggerCloudAssetsCache();
@@ -1168,7 +1242,7 @@
     renderProps();
     renderCenter();
     buildDocSelect();
-    if (S.proj.pdf && S.proj.pdf.path && (isCloudRef(S.proj.pdf.path) || (isAssetRef(S.proj.pdf.path) && window.WebBridge && (await WebBridge.hasAsset(S.proj.pdf.path) || (window.CloudSync && CloudSync.canDownloadFromCloud()))) || (IS_ELECTRON && fs && (fs.existsSync(S.proj.pdf.path) || (window.CloudSync && CloudSync.canDownloadFromCloud()))))) {
+    if (S.proj.pdf && S.proj.pdf.path && (isCloudRef(S.proj.pdf.path) || (isAssetRef(S.proj.pdf.path) && window.WebBridge && (await WebBridge.hasAsset(S.proj.pdf.path) || (window.CloudSync && CloudSync.canDownloadFromCloud()))) || (IS_ELECTRON && ((await pathExistsAsync(S.proj.pdf.path)) || (window.CloudSync && CloudSync.canDownloadFromCloud()))))) {
       await openPdfPath(S.proj.pdf.path, { page: S.proj.pdf.page, zoom: S.proj.pdf.zoom, skipBuildDocSelect: true });
     } else if (CCF.viewer) {
       CCF.viewer.clear();
@@ -1240,66 +1314,96 @@
     say(`🗑️ 部屋「${del.name}」を削除しました`);
   }
 
-  function duplicateRoom(roomId, targetKey, newName) {
-    cp('部屋の複製');
-    saveProject(true);
+  async function runRoomTransferTx(label, keys, fn) {
+    const scenarioIds = [...new Set((keys || []).filter(k => k && k !== '_default').map(String))];
+    const execSave = () => (typeof window !== 'undefined' && typeof window.runInSaveBatch === 'function') ? window.runInSaveBatch(fn) : fn();
+    if (typeof window !== 'undefined' && window.AppHistory && typeof window.AppHistory.runTransaction === 'function') {
+      return await window.AppHistory.runTransaction(label, execSave, scenarioIds.length ? { scenarioIds } : undefined);
+    }
+    cp(label);
+    return await execSave();
+  }
+
+  async function duplicateRoom(roomId, targetKey, newName) {
     targetKey = targetKey || S.key;
-    const srcContainer = getRoomContainer(S.key);
-    const srcRoom = srcContainer.rooms.find(x => x.id === roomId) || S.rooms.find(x => x.id === S.roomId);
-    if (!srcRoom) return;
-    const name = (newName || `${srcRoom.name} (コピー)`).trim();
-    const clonedProject = ccfClone(srcRoom.project);
-    const targetContainer = getRoomContainer(targetKey);
-    const newRoom = {
-      id: M.newId(),
-      name,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      project: clonedProject
-    };
-    targetContainer.rooms.push(newRoom);
-    targetContainer.activeRoomId = newRoom.id;
-    saveRoomContainer(targetKey, targetContainer);
-    if (targetKey === S.key) {
-      S.rooms = targetContainer.rooms;
-      switchRoom(newRoom.id);
-      say(`📋 部屋「${name}」を複製しました`);
+    if (typeof window !== 'undefined' && typeof window.ensureScenarioHydrated === 'function') {
+      if (S.key && S.key !== '_default') await window.ensureScenarioHydrated(S.key);
+      if (targetKey && targetKey !== '_default' && String(targetKey) !== String(S.key)) {
+        await window.ensureScenarioHydrated(targetKey);
+      }
+    }
+    let createdRoom = null;
+    await runRoomTransferTx('部屋の複製', [S.key, targetKey], async () => {
+      saveProject(true);
+      const srcContainer = getRoomContainer(S.key);
+      const srcRoom = srcContainer.rooms.find(x => x.id === roomId) || S.rooms.find(x => x.id === S.roomId);
+      if (!srcRoom) return;
+      const name = (newName || `${srcRoom.name} (コピー)`).trim();
+      const clonedProject = ccfClone(srcRoom.project);
+      const targetContainer = getRoomContainer(targetKey);
+      const newRoom = {
+        id: M.newId(),
+        name,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        project: clonedProject
+      };
+      targetContainer.rooms.push(newRoom);
+      targetContainer.activeRoomId = newRoom.id;
+      saveRoomContainer(targetKey, targetContainer);
+      createdRoom = newRoom;
+    });
+    if (!createdRoom) return null;
+    if (String(targetKey) === String(S.key)) {
+      const sc = S.key !== '_default' ? scenarioObj(S.key) : null;
+      S.rooms = (sc && Array.isArray(sc.ccfRooms)) ? sc.ccfRooms : getRoomContainer(S.key).rooms;
+      await switchRoom(createdRoom.id);
+      say(`📋 部屋「${createdRoom.name}」を複製しました`);
     } else {
       const destSc = scenarioObj(targetKey);
       const destName = destSc ? destSc.title : '（シナリオ未選択）';
-      say(`📋 部屋「${name}」を「${destName}」に複製しました`);
-      switchProject(targetKey, newRoom.id);
+      say(`📋 部屋「${createdRoom.name}」を「${destName}」に複製しました`);
+      await switchProject(targetKey, createdRoom.id);
     }
-    return newRoom;
+    return createdRoom;
   }
 
-  function linkRoomToScenario(roomId, targetKey) {
-    if (!targetKey || targetKey === S.key) return;
-    cp('部屋の紐付け');
-    saveProject(true);
-    const srcContainer = getRoomContainer(S.key);
-    const roomIdx = srcContainer.rooms.findIndex(x => x.id === roomId);
-    if (roomIdx < 0) return;
-    const [room] = srcContainer.rooms.splice(roomIdx, 1);
-    if (!srcContainer.rooms.length) {
-      srcContainer.rooms.push({
-        id: M.newId(),
-        name: 'メイン部屋',
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        project: M.sanitizeProject(null)
-      });
+  async function linkRoomToScenario(roomId, targetKey) {
+    if (!targetKey || String(targetKey) === String(S.key)) return;
+    if (typeof window !== 'undefined' && typeof window.ensureScenarioHydrated === 'function') {
+      if (S.key && S.key !== '_default') await window.ensureScenarioHydrated(S.key);
+      if (targetKey !== '_default') await window.ensureScenarioHydrated(targetKey);
     }
-    srcContainer.activeRoomId = srcContainer.rooms[0].id;
-    saveRoomContainer(S.key, srcContainer);
-    const targetContainer = getRoomContainer(targetKey);
-    targetContainer.rooms.push(room);
-    targetContainer.activeRoomId = room.id;
-    saveRoomContainer(targetKey, targetContainer);
+    let movedRoom = null;
+    await runRoomTransferTx('部屋の紐付け', [S.key, targetKey], async () => {
+      saveProject(true);
+      const srcContainer = getRoomContainer(S.key);
+      const roomIdx = srcContainer.rooms.findIndex(x => x.id === roomId);
+      if (roomIdx < 0) return;
+      const [room] = srcContainer.rooms.splice(roomIdx, 1);
+      if (!srcContainer.rooms.length) {
+        srcContainer.rooms.push({
+          id: M.newId(),
+          name: 'メイン部屋',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          project: M.sanitizeProject(null)
+        });
+      }
+      srcContainer.activeRoomId = srcContainer.rooms[0].id;
+      S.rooms = srcContainer.rooms;
+      saveRoomContainer(S.key, srcContainer);
+      const targetContainer = getRoomContainer(targetKey);
+      targetContainer.rooms.push(room);
+      targetContainer.activeRoomId = room.id;
+      saveRoomContainer(targetKey, targetContainer);
+      movedRoom = room;
+    });
+    if (!movedRoom) return;
     const destSc = scenarioObj(targetKey);
     const destName = destSc ? destSc.title : '（シナリオ未選択）';
-    say(`🔗 部屋「${room.name}」を「${destName}」に紐付けました`);
-    switchProject(targetKey, room.id);
+    say(`🔗 部屋「${movedRoom.name}」を「${destName}」に紐付けました`);
+    await switchProject(targetKey, movedRoom.id);
   }
 
   function openDuplicateRoomDialog(key, roomId) {
@@ -1339,7 +1443,7 @@
         const name = (ov.querySelector('#ccfDupName').value || '').trim() || `${room.name} (コピー)`;
         const destKey = ov.querySelector('#ccfDupDest').value;
         close();
-        duplicateRoom(room.id, destKey, name);
+        void duplicateRoom(room.id, destKey, name).catch(er => { if (typeof logSoft === 'function') logSoft('duplicateRoom', er); });
       }
     });
     ov.addEventListener('mousedown', e => { if (e.target === ov) close(); });
@@ -1382,7 +1486,7 @@
       if (b.dataset.act === 'ok') {
         const destKey = ov.querySelector('#ccfLinkDest').value;
         close();
-        linkRoomToScenario(room.id, destKey);
+        void linkRoomToScenario(room.id, destKey).catch(er => { if (typeof logSoft === 'function') logSoft('linkRoomToScenario', er); });
       }
     });
     ov.addEventListener('mousedown', e => { if (e.target === ov) close(); });
@@ -1467,21 +1571,38 @@
   async function openPdfPath(p, ov) {
     ov = ov || {};
     const mySeq = ++openPdfSeq;
-    if (IS_ELECTRON && fs && CCF.assets && typeof CCF.assets.resolveScenarioLocalDocPath === 'function') {
+    if (IS_ELECTRON && CCF.assets && typeof CCF.assets.resolveScenarioLocalDocPath === 'function') {
+      const resolveLocalAsync = async (candA, candB) => {
+        let hit = (candA ? CCF.assets.resolveScenarioLocalDocPath(S.key, candA) : '')
+          || (candB ? CCF.assets.resolveScenarioLocalDocPath(S.key, candB) : '');
+        if (!hit && typeof CCF.assets.getScenarioLocalFileMapAsync === 'function') {
+          const sc0 = scenarioObj(S.key);
+          if (sc0) {
+            await CCF.assets.getScenarioLocalFileMapAsync(S.key, sc0);
+            if (mySeq !== openPdfSeq) return '';
+            hit = (candA ? CCF.assets.resolveScenarioLocalDocPath(S.key, candA) : '')
+              || (candB ? CCF.assets.resolveScenarioLocalDocPath(S.key, candB) : '');
+          }
+        }
+        if (hit && (await pathExistsAsync(hit))) return hit;
+        return '';
+      };
       if (isDocTextRef(p)) {
         const dt0 = findDocTextForPath(p);
         const candName = (dt0 && dt0.name) || baseName(p);
-        const resolved = (candName ? CCF.assets.resolveScenarioLocalDocPath(S.key, candName) : '')
-          || CCF.assets.resolveScenarioLocalDocPath(S.key, p);
-        if (resolved && fs.existsSync(resolved)) {
+        const resolved = await resolveLocalAsync(candName, p);
+        if (mySeq !== openPdfSeq) return false;
+        if (resolved) {
           p = resolved;
           invalidateDocListCache();
         }
       } else {
-        const needResolve = isMissingDocRef(p) || (!isCloudRef(p) && !isAssetRef(p) && !fs.existsSync(p));
+        const needResolve = isMissingDocRef(p) || (!isCloudRef(p) && !isAssetRef(p) && !(await pathExistsAsync(p)));
+        if (mySeq !== openPdfSeq) return false;
         if (needResolve) {
-          const resolved = CCF.assets.resolveScenarioLocalDocPath(S.key, p);
-          if (resolved && fs.existsSync(resolved)) {
+          const resolved = await resolveLocalAsync(p, '');
+          if (mySeq !== openPdfSeq) return false;
+          if (resolved) {
             p = resolved;
             invalidateDocListCache();
           }
@@ -1499,9 +1620,12 @@
         addedRef = true;
       }
     }
-    if (IS_ELECTRON && fs && S.key && S.key !== '_default' && p && !isCloudRef(p) && !isAssetRef(p) && !isDocTextRef(p) && !isMissingDocRef(p)) {
+    if (IS_ELECTRON && S.key && S.key !== '_default' && p && !isCloudRef(p) && !isAssetRef(p) && !isDocTextRef(p) && !isMissingDocRef(p)) {
       let isRealFile = false;
-      try { isRealFile = fs.existsSync(p) && fs.statSync(p).isFile(); } catch (_) { isRealFile = false; }
+      try {
+        if (fs && fs.promises && fs.promises.stat) isRealFile = (await fs.promises.stat(p)).isFile();
+        else if (fs) isRealFile = fs.existsSync(p) && fs.statSync(p).isFile();
+      } catch (_) { isRealFile = false; }
       if (isRealFile && CCF.assets && typeof CCF.assets.addPaths === 'function') {
         const sc = scenarioObj(S.key);
         if (sc) {
@@ -2173,6 +2297,13 @@
       if (e.target.closest('#ccfList [data-n]')) return CCF.onNpcClick(e);
     });
     window.addEventListener('ccf-refs-changed', () => { invalidateDocListCache(); updateAssetCount(); try { buildDocSelect(); } catch (e) { /* noop */ } });
+    window.addEventListener('ccf-local-scan-updated', ev => {
+      const keys = ev && ev.detail && Array.isArray(ev.detail.keys) ? ev.detail.keys : [];
+      if (keys.length && S.key && !keys.includes(String(S.key))) return;
+      invalidateDocListCache();
+      updateAssetCount();
+      try { buildDocSelect(); } catch (e) { /* noop */ }
+    });
     window.addEventListener('cloud-cache-changed', ev => {
       const sid = ev && ev.detail && ev.detail.scenarioId ? String(ev.detail.scenarioId) : '';
       if (!S.key || S.key === '_default' || (sid && sid !== String(S.key))) return;
@@ -2248,6 +2379,9 @@
   async function activateProject(key, roomId) { buildProjectSelect(); if (!document.body || document.body.dataset.activeTab !== 'ccfTab') switchTab('ccfTab'); await onShow(); if (key !== S.key || (roomId && roomId !== S.roomId)) await switchProject(key, roomId); else { renderCenter(); buildDocSelect(); if (CCF.library) CCF.library.render(); } }
   function onScenarioDeleted(id, sc) {
     invalidateDocListCache();
+    if (typeof window !== 'undefined' && typeof window.markScenarioDeleted === 'function' && id != null) {
+      window.markScenarioDeleted(id);
+    }
     try {
       if (IS_ELECTRON && fs && id != null) {
         const f = projFile(id);
@@ -2278,6 +2412,14 @@
       if (CCF.assets && CCF.assets.invalidateUnified) CCF.assets.invalidateUnified(null, false);
       if (S.ready) {
         if (S.key !== '_default' && !scenarioObj(S.key)) S.key = '_default';
+        const curSc = S.key !== '_default' ? scenarioObj(S.key) : null;
+        if (curSc && curSc._detailHydrated === false && typeof window !== 'undefined' && typeof window.ensureScenarioHydrated === 'function') {
+          const targetKey = String(S.key);
+          void window.ensureScenarioHydrated(targetKey).then(() => {
+            if (String(S.key) === targetKey && curSc._detailHydrated !== false) onCloudSyncApplied();
+          });
+          return;
+        }
         const container = getRoomContainer(S.key);
         S.rooms = container.rooms;
         if (!S.rooms.some(r => r.id === S.roomId)) {
@@ -2287,7 +2429,7 @@
         S.proj = curRoom ? curRoom.project : M.sanitizeProject(null);
         applyLocalPdfPos(S.key, S.roomId, S.proj, curRoom && curRoom.updatedAt);
         if (CCF.sceneUI && CCF.sceneUI.onProjectSwitch) CCF.sceneUI.onProjectSwitch();
-        buildProjectSelect(); renderProps(); renderCenter(); buildDocSelect();
+        buildProjectSelect(); renderRoomSelect(); renderProps(); renderCenter(); buildDocSelect();
         if (CCF.library) CCF.library.render();
       }
     } catch (e) { if (typeof logSoft === 'function') logSoft('onCloudSyncApplied', e); }

@@ -5,7 +5,9 @@ let secretHOs = [], activeHO = -1;
 const hoId = () => 'hb_' + Math.random().toString(36).slice(2, 9);
 const newHOItem = () => ({ id: hoId(), type: 'item', keyName: '', val: '', decorStyle: 'default', subItems: [] });
 const newHO = () => ({ name: 'HO' + (secretHOs.length + 1), tagline: '', blocks: [newHOItem()] });
-const sanitizeSubs = list => (Array.isArray(list) ? list : []).filter(o => o && typeof o === 'object').map(o => ({ title: _s(o.title), val: _s(o.val), style: o.style === 'bold' ? 'bold' : 'plain' }));
+const sanitizeSubs = list => (typeof sanitizeSubItems === 'function'
+  ? sanitizeSubItems(list).map(s => (isSubImage(s) ? { type: 'image', previewUrl: s.previewUrl } : s))
+  : (Array.isArray(list) ? list : []).filter(o => o && typeof o === 'object').map(o => ({ title: _s(o.title), val: _s(o.val), style: o.style === 'bold' ? 'bold' : 'plain' })));
 const safeId = v => String(v == null ? '' : v).replace(/[^\w-]/g, '_') || hoId();   // 画面のHTML属性に入るので、英数字・_・- だけにする
 const uniqIds = arr => { const seen = new Set(); arr.forEach(b => { while (seen.has(b.id)) b.id += '_' + Math.random().toString(36).slice(2, 5); seen.add(b.id); }); return arr; };
 function sanitizeHOs(list) {   // 取り込み・同期・旧形式（テキストだけのブロック）のデータを、今の形に整える
@@ -33,7 +35,16 @@ function applyHoView() {   // HOタブの間は、入力欄もプレビューも
 }
 const hoDecorSelect = b => `<select data-ho-in="decor" title="本文の装飾">${decorOptionsHtml(b.decorStyle)}</select>`;
 function hoSubsHtml(b) {   // HO側：共通のサブ項目UIに、HO用の操作属性を渡す
-  return subItemsEditorHtml(b.subItems, (k, i) => k === 'add' ? 'data-ho-act="sub-add"' : k === 'del' ? `data-ho-act="sub-del" data-si="${i}"` : `data-ho-in="sub-${k}"`);
+  return subItemsEditorHtml(b.subItems, (k, i) => {
+    if (k === 'add' || k === 'add-split' || k === 'add-img') return `data-ho-act="sub-${k}"`;
+    if (k === 'del' || k === 'up' || k === 'down' || k === 'ins-text' || k === 'ins-split' || k === 'ins-img') return `data-ho-act="sub-${k}" data-si="${i}"`;
+    if (k === 'img-pick') return `data-ho-act="sub-pick" data-si="${i}"`;
+    if (k === 'img-clear') return `data-ho-act="sub-img-clear" data-si="${i}"`;
+    if (k === 'img-gallery') return `data-ho-act="sub-gallery" data-si="${i}"`;
+    if (k === 'img-file') return `data-ho-in="sub-file" data-si="${i}"`;
+    if (k === 'img-url') return `data-ho-in="sub-url" data-si="${i}"`;
+    return `data-ho-in="sub-${k}"`;
+  });
 }
 const hoBadge = b => (b.val && b.val.trim()) || (b.subItems || []).length ? '<span class="type-badge has-val">🟢 入力あり</span>' : '';
 function renderHoPanel() {
@@ -50,17 +61,43 @@ function renderHoPanel() {
   box.innerHTML = `<div class="card"><div class="ho-head"><input type="text" data-ho-in="name" value="${escapeHTML(h.name)}" placeholder="HO名（例: HO2。タブ名に反映されます）" style="max-width:200px"><button type="button" class="btn-sort" data-ho-act="tab-left" title="タブを左へ">◀ 左へ</button><button type="button" class="btn-sort" data-ho-act="tab-right" title="タブを右へ">右へ ▶</button><button type="button" class="btn-sort btn-danger" data-ho-act="del-ho">🗑 このHOを削除</button></div><input type="text" data-ho-in="tagline" value="${escapeHTML(h.tagline)}" placeholder="導入の一文（1行目「# HO名：__ここ__」。空欄なら見出し行なし）" style="margin-bottom:12px"><div class="ho-imghint">🖼️ 画像は、下の「＋ 画像を追加」ボタンから追加できます。画像ファイルをこの入力欄へドラッグ＆ドロップしても追加できます（画像ブロックの枠に落とすと、そのブロックに入ります）。</div><div class="ho-add" style="margin-bottom:10px"><button type="button" class="btn btn-secondary" data-ho-act="expand-all">▼ すべて開く</button><button type="button" class="btn btn-secondary" data-ho-act="collapse-all">▲ すべて閉じる</button></div>${blocks}<div class="ho-add"><button type="button" class="btn btn-secondary" data-ho-act="add-item">＋ 項目ブロックを追加</button><button type="button" class="btn btn-secondary" data-ho-act="add-image">＋ 画像を追加（ドラッグ＆ドロップも可）</button><button type="button" class="btn btn-secondary" data-ho-act="add-split">✂️ 投稿分割</button><button type="button" class="btn btn-secondary" data-ho-act="auto-split">✂️ 自動分割</button></div></div>`;
 }
 const hoHeading = h => { const t = (h.tagline || '').trim(); return t ? `# ${(h.name || '').trim() || 'HO'}：__${t}__` : ''; };
-function hoMessages(h) {   // DMに貼る単位。連続する項目ブロックは1つのメッセージにまとめ、画像・投稿分割ブロックのところで区切る（ブロック間は空行2つ）
+function hoMessages(h) {   // DMに貼る単位。連続する項目ブロックは1つのメッセージにまとめ、画像・投稿分割ブロック（サブ項目含む）のところで区切る（ブロック間は空行2つ）
   const cfg = appState.formatConfig || defaultFormatConfig, head = hoHeading(h), out = []; let buf = [], used = false;
   const flush = () => { if (!buf.length) return; out.push({ kind: 'text', text: (!used && head ? head + '\n\n\n' : '') + buf.join('\n\n\n'), id: 'g' + out.length }); used = true; buf = []; };
   h.blocks.forEach(b => {
     if (b.type === 'image') { flush(); if (b.previewUrl) out.push({ kind: 'image', url: b.previewUrl, id: b.id }); }
     else if (b.type === 'split') { flush(); if (out.length && out[out.length - 1].kind !== 'split') out.push({ kind: 'split', id: b.id }); }
-    else { const t = formatItemSection(b.keyName, b.val, b.subItems, b.decorStyle, cfg); if (t) buf.push(t); }
+    else if (typeof buildItemSegments === 'function') {
+      const segs = buildItemSegments(b.keyName, b.val, b.subItems, b.decorStyle, cfg);
+      segs.forEach((seg, si) => {
+        if (seg.kind === 'split') { flush(); if (out.length && out[out.length - 1].kind !== 'split') out.push({ kind: 'split', id: b.id + '_ss' + si }); }
+        else if (seg.kind === 'image') { flush(); if (seg.url) out.push({ kind: 'image', url: seg.url, id: b.id + '_si' + si }); }
+        else if (seg.kind === 'text' && seg.text) { buf.push(seg.text); }
+      });
+    } else {
+      const t = formatItemSection(b.keyName, b.val, b.subItems, b.decorStyle, cfg); if (t) buf.push(t);
+    }
   });
   flush(); while (out.length && out[out.length - 1].kind === 'split') out.pop();
   if (head && !used) out.unshift({ kind: 'text', text: head, id: 'head' });
   return out;
+}
+function getHoCopyText(h) {   // アクティブなHO（DMプレビュー）タブの投稿用テキスト（右上の「📋 投稿内容をコピー」連動用）
+  if (!h) return '';
+  const vertical = !!document.getElementById('verticalImageMode')?.checked;
+  const msgs = hoMessages(h);
+  const parts = [[]];
+  msgs.forEach(m => {
+    if (m.kind === 'split') {
+      if (parts[parts.length - 1].length) parts.push([]);
+    } else if (m.kind === 'text' && m.text) {
+      parts[parts.length - 1].push(m.text);
+    } else if (m.kind === 'image' && !vertical && m.url && !/^(data:|blob:|@img:)/.test(m.url)) {
+      parts[parts.length - 1].push(m.url);
+    }
+  });
+  const nonEmpty = parts.map(p => p.join('\n\n\n').trim()).filter(Boolean);
+  return nonEmpty.map((t, i) => (i === 0 ? t : `\n\n----- ✂️ 分割（ここから${i + 1}通目）-----\n\n` + t)).join('');
 }
 async function copyTextToClipboard(t) {
   try { await navigator.clipboard.writeText(t); } catch (e) { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (x) { logSoft('copy', x); } ta.remove(); }
@@ -86,6 +123,18 @@ function renderHoPreview() {   // そのHOのDM風プレビュー。コピー・
   async function addImages(files, target) {   // 画像の追加（圧縮して保持）。対象の画像ブロックがあればそこへ、残りは後ろに新しいブロックとして追加
     const h = cur(); if (!h) return; const imgs = files.filter(f => f.type.startsWith('image/'));
     for (let i = 0; i < imgs.length; i++) { const url = await compressImage(imgs[i], 1280, 1280, 0.8); if (i === 0 && target) target.previewUrl = url; else h.blocks.splice(target ? h.blocks.indexOf(target) + i : h.blocks.length, 0, { id: hoId(), type: 'image', previewUrl: url, collapsed: false }); }
+    renderHoPanel(); changed();
+  }
+  async function addSubImages(files, block, subIdx) {   // サブ項目画像への追加（複数枚なら直後に連続挿入）
+    const h = cur(); if (!h || !block) return;
+    const imgs = files.filter(f => f.type.startsWith('image/'));
+    if (!imgs.length) return;
+    const subs = (block.subItems = block.subItems || []);
+    for (let i = 0; i < imgs.length; i++) {
+      const url = await compressImage(imgs[i], 1280, 1280, 0.8);
+      if (i === 0 && subs[subIdx] && isSubImage(subs[subIdx])) subs[subIdx].previewUrl = url;
+      else subs.splice(Math.min(subs.length, Math.max(0, subIdx + i)), 0, newSubImage(url));
+    }
     renderHoPanel(); changed();
   }
   function autoSplit() {   // 各メッセージが1900文字以内になるよう、項目ブロックの境目に分割ポイントを自動挿入（手動の分割・画像は区切りとして尊重）
@@ -122,6 +171,7 @@ function renderHoPreview() {   // そのHOのDM風プレビュー。コピー・
     if (act === 'del-ho') { if (!(await appConfirm('このHO「' + (h.name || 'HO') + '」を削除しますか？', { okText: '削除', danger: true }))) return; secretHOs.splice(activeHO, 1); activeHO = -1; renderHoAll(); saveHoDraft(); scheduleDraftSave(); return; }
     if (act === 'tab-left') { moveTab(activeHO, activeHO - 1); return; } if (act === 'tab-right') { moveTab(activeHO, activeHO + 1); return; }
     if (act === 'pick') { const fi = el.closest('[data-hb]').querySelector('[data-ho-in="file"]'); if (fi && !(e.target.matches && e.target.matches('input'))) fi.click(); return; }
+    if (act === 'sub-pick') { const fi = el.querySelector('[data-ho-in="sub-file"]'); if (fi && !(e.target.matches && e.target.matches('input'))) fi.click(); return; }
     if (act === 'fmt') { const ta = el.closest('[data-hb]').querySelector('[data-ho-in="text"]'); if (ta) fmtText(ta, el.dataset.fb, el.dataset.fa || ''); return; }
     if (act === 'auto-split') { autoSplit(); return; }
     if (act === 'add-item') h.blocks.push(newHOItem());
@@ -131,8 +181,26 @@ function renderHoPreview() {   // そのHOのDM風プレビュー。コピー・
     else if (act === 'img-clear' && b) b.previewUrl = '';
     else if (act === 'gallery' && b) { pickGalleryImage().then(url => { if (url) { b.previewUrl = url; renderHoPanel(); changed(); } }); return; }
     else if (act === 'add-image') h.blocks.push({ id: hoId(), type: 'image', previewUrl: '' });
-    else if (act === 'sub-add' && b) b.subItems.push(newSub());
-    else if (act === 'sub-del' && b) b.subItems.splice(Number(el.dataset.si), 1);
+    else if (act === 'sub-add' && b) (b.subItems = b.subItems || []).push(newSub());
+    else if (act === 'sub-add-split' && b) (b.subItems = b.subItems || []).push(newSubSplit());
+    else if (act === 'sub-add-img' && b) (b.subItems = b.subItems || []).push(newSubImage());
+    else if ((act === 'sub-ins-text' || act === 'sub-ins-split' || act === 'sub-ins-img') && b) {
+      const si = Math.max(0, Number(el.dataset.si) || 0);
+      const item = act === 'sub-ins-split' ? newSubSplit() : act === 'sub-ins-img' ? newSubImage() : newSub();
+      (b.subItems = b.subItems || []).splice(si, 0, item);
+    }
+    else if (act === 'sub-up' && b) { if (!moveItem(b.subItems || [], Number(el.dataset.si), -1)) return; }
+    else if (act === 'sub-down' && b) { if (!moveItem(b.subItems || [], Number(el.dataset.si), 1)) return; }
+    else if (act === 'sub-del' && b) (b.subItems || []).splice(Number(el.dataset.si), 1);
+    else if (act === 'sub-img-clear' && b) { const s = (b.subItems || [])[Number(el.dataset.si)]; if (s && isSubImage(s)) s.previewUrl = ''; }
+    else if (act === 'sub-gallery' && b) {
+      const si = Number(el.dataset.si);
+      pickGalleryImage().then(url => {
+        const s = (b.subItems || [])[si];
+        if (url && s && isSubImage(s)) { s.previewUrl = url; renderHoPanel(); changed(); }
+      });
+      return;
+    }
     else if (b) { const i = h.blocks.indexOf(b); if (act === 'del-block') h.blocks.splice(i, 1); else if (act === 'up') moveItem(h.blocks, i, -1); else if (act === 'down') moveItem(h.blocks, i, 1); }
     renderHoPanel(); changed();
   });
@@ -141,10 +209,17 @@ function renderHoPreview() {   // そのHOのDM風プレビュー。コピー・
     if (k === 'name') { cur().name = v; renderHoTabs(); }   // タブ名にすぐ反映
     else if (k === 'tagline') cur().tagline = v;
     else if (b && k === 'key') b.keyName = v; else if (b && k === 'text') b.val = v; else if (b && k === 'decor') b.decorStyle = v; else if (b && k === 'url') b.previewUrl = v.trim();
+    else if (k === 'sub-url' && sub()) { const s = sub(); if (isSubImage(s)) s.previewUrl = v.trim(); }
     else if (k.startsWith('sub-') && sub()) sub()[SUB_FIELD[k.slice(4)]] = v;
     changed();
   });
   document.addEventListener('change', async e => {
+    const subFi = e.target.closest && e.target.closest('[data-ho-in="sub-file"]');
+    if (subFi && cur() && subFi.files && subFi.files[0]) {
+      const b = blk(subFi);
+      if (b) await addSubImages([...subFi.files], b, Number(subFi.dataset.si));
+      return;
+    }
     const el = e.target.closest && e.target.closest('[data-ho-in="file"]'); if (!el || !cur() || !el.files[0]) return; const b = blk(el); if (!b) return;
     await addImages([...el.files], b);
   });
@@ -166,7 +241,15 @@ function renderHoPreview() {   // そのHOのDM風プレビュー。コピー・
     const h = cur(), w = e.target.closest && e.target.closest('[data-hb]'), tb = e.target.closest && e.target.closest('[data-hdrag]');
     if (dragHb && h && w) { e.preventDefault(); if (w.dataset.hb !== dragHb) { const r = w.getBoundingClientRect(), after = e.clientY > r.top + r.height / 2, from = h.blocks.findIndex(x => x.id === dragHb), [m] = h.blocks.splice(from, 1), ti = h.blocks.findIndex(x => x.id === w.dataset.hb); h.blocks.splice(after ? ti + 1 : ti, 0, m); renderHoPanel(); changed(); } dragHb = null; return; }
     if (dragTab >= 0 && tb) { e.preventDefault(); moveTab(dragTab, Number(tb.dataset.hdrag)); dragTab = -1; return; }
-    if (h && e.dataTransfer && e.dataTransfer.files.length && e.target.closest && e.target.closest('#hoPanel')) { e.preventDefault(); await addImages([...e.dataTransfer.files], w && h.blocks.find(x => x.id === w.dataset.hb && x.type === 'image')); }
+    if (h && e.dataTransfer && e.dataTransfer.files.length && e.target.closest && e.target.closest('#hoPanel')) {
+      e.preventDefault();
+      const subZone = e.target.closest && e.target.closest('[data-ho-act="sub-pick"]');
+      if (subZone && w) {
+        const b = h.blocks.find(x => x.id === w.dataset.hb);
+        if (b) { await addSubImages([...e.dataTransfer.files], b, Number(subZone.dataset.si)); return; }
+      }
+      await addImages([...e.dataTransfer.files], w && h.blocks.find(x => x.id === w.dataset.hb && x.type === 'image'));
+    }
   });
   renderHoAll();
 })();

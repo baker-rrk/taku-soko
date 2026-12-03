@@ -15,6 +15,107 @@
     return (window.WebBridge && WebBridge.isAssetRef(p)) ? WebBridge.assetBasename(p) : ((isElec && path) ? path.basename(p) : String(p || '').split(/[\\/]/).pop());
   };
   const zipWriter = () => require(path.join(CCF.APP_DIR, 'ccfolia', 'main', 'zip_writer.js'));
+  const yieldExportMain = () => (window.TakuBgScheduler && typeof window.TakuBgScheduler.yieldToMain === 'function')
+    ? window.TakuBgScheduler.yieldToMain()
+    : new Promise(resolve => setTimeout(resolve, 0));
+
+  const EXPORT_CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  async function crc32ExportChunked(u8) {
+    let c = 0xFFFFFFFF;
+    const CHUNK = 1024 * 1024;
+    for (let off = 0; off < u8.length; off += CHUNK) {
+      const end = Math.min(u8.length, off + CHUNK);
+      for (let i = off; i < end; i++) {
+        c = EXPORT_CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+      }
+      if (end < u8.length) await yieldExportMain();
+    }
+    return (c ^ 0xFFFFFFFF) >>> 0;
+  }
+
+  async function buildZipBlobAsync(entries) {
+    const list = Array.isArray(entries) ? entries : [];
+    const te = new TextEncoder();
+    const d = new Date();
+    const dosTime = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xFFFF;
+    const dosDate = (((Math.max(1980, d.getFullYear()) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+    const parts = [], central = [], seen = new Set();
+    let offset = 0;
+
+    for (let idx = 0; idx < list.length; idx++) {
+      const e = list[idx];
+      const name = String(e.name == null ? '' : e.name).replace(/\\/g, '/').replace(/^\/+/, '');
+      if (!name || name.split('/').some(p => p === '..')) throw new Error('ZIPに入れられないファイル名です: ' + e.name);
+      const lk = name.toLowerCase();
+      if (seen.has(lk)) throw new Error('ZIP内のファイル名が重複しています: ' + name);
+      seen.add(lk);
+
+      const raw = e.data instanceof Uint8Array
+        ? e.data
+        : (typeof e.data === 'string' ? te.encode(e.data) : new Uint8Array(e.data || []));
+      const rawLen = raw.length;
+      const crc = await crc32ExportChunked(raw);
+      let body = raw, method = 0;
+      if (!e.store && rawLen >= 64 && typeof CompressionStream === 'function') {
+        try {
+          const cs = new CompressionStream('deflate-raw');
+          const w = cs.writable.getWriter();
+          const wp = w.write(raw).then(() => w.close());
+          const rp = new Response(cs.readable).arrayBuffer();
+          const [, zBuf] = await Promise.all([wp, rp]);
+          const z = new Uint8Array(zBuf);
+          if (z.length < rawLen) { body = z; method = 8; }
+        } catch (_) {}
+      }
+      const nameBuf = te.encode(name);
+      const h = new Uint8Array(30), dv = new DataView(h.buffer);
+      dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x0800, true); dv.setUint16(8, method, true);
+      dv.setUint16(10, dosTime, true); dv.setUint16(12, dosDate, true); dv.setUint32(14, crc, true);
+      dv.setUint32(18, body.length, true); dv.setUint32(22, rawLen, true); dv.setUint16(26, nameBuf.length, true); dv.setUint16(28, 0, true);
+      parts.push(h, nameBuf);
+      if (body.length) parts.push(body);
+      central.push({ nameBuf, method, crc, csize: body.length, usize: rawLen, offset });
+      offset += 30 + nameBuf.length + body.length;
+      await yieldExportMain();
+    }
+    const cdStart = offset;
+    let cdSize = 0;
+    for (const c of central) {
+      const h = new Uint8Array(46), dv = new DataView(h.buffer);
+      dv.setUint32(0, 0x02014b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 20, true); dv.setUint16(8, 0x0800, true); dv.setUint16(10, c.method, true);
+      dv.setUint16(12, dosTime, true); dv.setUint16(14, dosDate, true); dv.setUint32(16, c.crc, true);
+      dv.setUint32(20, c.csize, true); dv.setUint32(24, c.usize, true); dv.setUint16(28, c.nameBuf.length, true); dv.setUint32(42, c.offset, true);
+      parts.push(h, c.nameBuf);
+      cdSize += 46 + c.nameBuf.length;
+    }
+    const end = new Uint8Array(22), edv = new DataView(end.buffer);
+    edv.setUint32(0, 0x06054b50, true); edv.setUint16(8, central.length, true); edv.setUint16(10, central.length, true);
+    edv.setUint32(12, cdSize, true); edv.setUint32(16, cdStart, true);
+    parts.push(end);
+    return new Blob(parts, { type: 'application/zip' });
+  }
+
+  async function writeZipAsync(file, entries) {
+    const ipc = (CCF.electron && CCF.electron.ipcRenderer)
+      || (typeof require === 'function' ? (() => { try { return require('electron').ipcRenderer; } catch (_) { return null; } })() : null);
+    if (ipc && typeof ipc.invoke === 'function') {
+      try {
+        const res = await ipc.invoke('taku:pack-zip-async', { outFile: file, entries });
+        if (res && res.ok) return res;
+      } catch (_) {}
+    }
+    await yieldExportMain();
+    return zipWriter().writeZip(file, entries);
+  }
   const ts = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '_' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()); };
   const safeName = s => String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 60) || 'room';
   const exportDir = () => { if (!isElec || !DATA_ROOT) return ''; const d = path.join(DATA_ROOT, 'ccfolia', 'exports'); fs.mkdirSync(d, { recursive: true }); return d; };
@@ -597,7 +698,7 @@
       const zipEntries = namedItems.map(x => ({ name: x.fname, data: x.buf, store: true }));
       const modeDesc = prefixMode === 'scene' ? 'シーン番号プレフィックス付き・個別ファイル化' : 'プレフィックスなし・1曲1ファイル';
       if (!isElec) {
-        const zipBlob = await WebBridge.buildZipBlob(zipEntries);
+        const zipBlob = await buildZipBlobAsync(zipEntries);
         lastBgmBlob = zipBlob; lastBgmName = zipName;
         WebBridge.downloadBlob(zipBlob, zipName, 'application/zip');
         paintRes(`<div class="ccf-wiz-result"><b>🎵 使用BGM・SEを別ZIPでダウンロードしました（${namedItems.length}ファイル / ${modeDesc}）</b>
@@ -609,7 +710,7 @@
         return { files: namedItems.map(x => x.fname), zipName, warnings };
       }
       const file = path.join(exportDir(), zipName);
-      const r = zipWriter().writeZip(file, zipEntries);
+      const r = await writeZipAsync(file, zipEntries);
       paintRes(`<div class="ccf-wiz-result"><b>🎵 使用BGM・SEを別ZIPで書き出しました（${namedItems.length}ファイル / ${modeDesc}）</b>
         <div class="ccf-wiz-path">${esc(file)}（${Math.round(r.bytes / 1024).toLocaleString()} KB）</div>
         <div><button type="button" class="ccf-btn" data-w="open" data-path="${esc(file)}">📂 フォルダで表示</button></div>
@@ -1005,11 +1106,11 @@
       lastZipName = fname; lastZipFilePath = ''; lastZipBlob = null;
       if (isElec) {
         const file = path.join(exportDir(), fname);
-        const r = zipWriter().writeZip(file, zipEntries);
+        const r = await writeZipAsync(file, zipEntries);
         fileLabel = file; byteLen = r.bytes; lastZipFilePath = file;
-        if (saveToCloudToo) cloudData = fs.readFileSync(file);
+        if (saveToCloudToo) cloudData = await fs.promises.readFile(file);
       } else {
-        const blob = await WebBridge.buildZipBlob(zipEntries);
+        const blob = await buildZipBlobAsync(zipEntries);
         lastZipBlob = blob; byteLen = blob.size; cloudData = blob;
         if (!cloudOnly) WebBridge.downloadBlob(blob, fname, 'application/zip');
       }
@@ -1069,11 +1170,11 @@
       lastZipName = fname; lastZipFilePath = ''; lastZipBlob = null;
       if (isElec) {
         const file = path.join(exportDir(), fname);
-        const r = zipWriter().writeZip(file, entries);
+        const r = await writeZipAsync(file, entries);
         fileLabel = file; byteLen = r.bytes; lastZipFilePath = file;
-        if (saveToCloudToo) cloudData = fs.readFileSync(file);
+        if (saveToCloudToo) cloudData = await fs.promises.readFile(file);
       } else {
-        const blob = await WebBridge.buildZipBlob(entries);
+        const blob = await buildZipBlobAsync(entries);
         lastZipBlob = blob; byteLen = blob.size; cloudData = blob;
         if (!cloudOnly) WebBridge.downloadBlob(blob, fname, 'application/zip');
       }

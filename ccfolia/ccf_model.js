@@ -303,7 +303,8 @@
   const RE_TRAIL_SYS = new RegExp('^(.+?)[\\s_/／・:：\\-]+(' + SYS_TOKEN_ALT + ')$', 'i');
   const RE_TITLE_PLAYERS = /[（(【\[][^）)】\]]*(?:\d+\s*(?:PL|pl|人|名|PC)|タイマン|ソロ|ペア)[^）)】\]]*[）)】\]]/g;
   const RE_TITLE_BRACKETS = /【([^】]*)】|\[([^\]]*)\]|（([^）]*)）|\(([^)]*)\)/g;
-  const RE_BRACKET_NOISE = /(?:CoC|6版|7版|クトゥルフ|エモクロア|インセイン|マダミス|シノビガミ|SW2\.?5|DX3|SPLL|秘匿|HO|R-?18|シナリオ|素材|一式|セット|同梱|追加|BGM|立ち絵|マップ|ZIP|PDF|ver\.?\s*\d|v\d+|更新|修正|改訂|オンライン|オフライン|Web|BOOTH|DL|配布|完全版|最新版|軽量版|分割版|統合版|\d{4}[./\-年]\d{1,2}|\d{4,8})/i;
+  const RE_TITLE_DUP_NUM_BRACKET = /\s*[(（\[]\s*\d{1,2}\s*[)）\]]\s*$/;
+  const RE_BRACKET_NOISE = /(?:CoC|6版|7版|クトゥルフ|エモクロア|インセイン|マダミス|シノビガミ|SW2\.?5|DX3|SPLL|秘匿|HO|R-?18|シナリオ|素材|一式|セット|同梱|追加|BGM|立ち絵|マップ|ZIP|PDF|ver\.?\s*\d|v\d+|更新|修正|改訂|オンライン|オフライン|Web|BOOTH|DL|配布|完全版|最新版|軽量版|分割版|統合版|20\d{2}\s*年|\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}[./\-年]\d{1,2}|\d{4,8})/i;
   const DIST_WORDS_STRICT = 'オンライン版|オフライン版|オンセ版|オフセ版|Web版|ウェブ版|BOOTH版|DL版|ダウンロード版|配布版|配布用|完全版|改訂版|修正版|最新版|軽量版|分割版|統合版|更新版|体験版|テスト版|β版|ベータ版|同梱版|PDF版|データ版';
   const DIST_WORDS_ALL = DIST_WORDS_STRICT + '|オンライン|オフライン|Web|BOOTH|DL|配布|一式|セット|まとめ';
   const RE_LEAD_DIST_SEP = new RegExp('^(?:' + DIST_WORDS_ALL + ')[\\s_\\-・:：/／]+(.+)$', 'i');
@@ -313,21 +314,53 @@
   const RE_GENERIC_ROLE_TITLE = /^(?:本文|本編|本篇|シナリオ|データ|テキスト|text|pdf|doc|docs|資料|情報|概要|kp|gm|キーパー|真相|解説|ho\d*|ハンドアウト|秘匿|立ち絵|npc|キャラ|人物|画像|image|images|img|imgs|素材|assets?|部屋|ルーム|room|rooms|マップ|map|maps|背景|前景|トレーラー|trailer|表紙|サムネ|bgm|se|音声|音楽|音源|audio|sound|ココフォリア|ccfolia|ccf|おまけ|特典|付録|追加|差分|修正|改訂|更新|一式|セット|まとめ|新しいフォルダー?(?:\s*\(\d+\))?|new\s*folder(?:\s*\(\d+\))?|untitled|downloads?|無題|[\d\s._-]+)$/i;
 
   function isGenericRoleTitle(raw) {
-    const s = str(raw).normalize('NFKC').replace(/\.(?:pdf|zip|txt|html?|md)$/i, '').trim();
+    const s = str(raw).normalize('NFKC').replace(/\.(?:pdf|zip|txt|html?|md|markdown|docx?)$/i, '').trim();
     return !s || RE_GENERIC_ROLE_TITLE.test(s);
   }
 
-  /** タイトルからノイズを除去し、システム名プレフィックスがあれば合わせて抽出する */
+  function extractSystemFromBracketText(innerNorm) {
+    const direct = matchTitleSystemToken(innerNorm);
+    if (direct) return direct;
+    const parts = str(innerNorm).split(/[\s・／/_\-、,&＆]+/).filter(Boolean);
+    for (const p of parts) {
+      const hit = matchTitleSystemToken(p);
+      if (hit) return hit;
+    }
+    if (/(?:CoC|クトゥルフ(?:神話)?(?:TRPG)?)\s*(?:第?\s*6\s*版|6th|ver\.?\s*6)|CoC\s*6(?!\d)/i.test(innerNorm)) return 'CoC6版';
+    if (/(?:新クトゥルフ|CoC|クトゥルフ(?:神話)?(?:TRPG)?)\s*(?:第?\s*7\s*版|7th|ver\.?\s*7)|CoC\s*7(?!\d)/i.test(innerNorm)) return 'CoC7版';
+    return '';
+  }
+
+  function extractPlayerCountFromBracketText(innerNorm) {
+    const t = str(innerNorm).normalize('NFKC').trim();
+    if (!t) return '';
+    const rangeM = t.match(/(\d{1,2})\s*[~〜\-ー]\s*(\d{1,2})\s*(?:PL|人|名)/i);
+    if (rangeM) return `${rangeM[1]}〜${rangeM[2]}PL`;
+    const openM = t.match(/(\d{1,2})\s*(?:PL|人|名)\s*[~〜～]/i);
+    if (openM) return `${openM[1]}PL〜`;
+    if (/タイマン/.test(t)) return 'タイマン';
+    if (/ソロ|1\s*人\s*用/.test(t)) return 'ソロ';
+    if (/ペア|デュオ/.test(t)) return '2PL';
+    const oneM = t.match(/(\d{1,2})\s*(?:PL|人用|人|名)/i);
+    if (oneM) return `${oneM[1]}PL`;
+    return '';
+  }
+
+  /** タイトルからノイズを除去し、システム名・人数プレフィックスがあれば合わせて抽出する（保存用：全角記号・▽・～・対になった-等の構成記号は保持） */
   function extractTitleAndSystem(raw, parentName) {
-    let s = str(raw).normalize('NFKC').replace(/\.(?:pdf|zip|txt|html?|md)$/i, '').trim();
+    let s = str(raw).replace(/\.(?:pdf|zip|txt|html?|md|markdown|docx?)$/i, '').trim();
     let system = '';
+    let playerCount = '';
     for (let iter = 0; iter < 5; iter++) {
       const prev = s;
-      // 先頭記号・五十音インデックス・数字インデックス（英字は1文字でも削らない）
-      s = s.replace(/^[☆★●◆◇■□▲△▼▽◎○◈✦✧※♪♫・\s\-_=~〜/／:：]+/, '').trim();
-      s = s.replace(/^[ぁ-んァ-ヶ][\s _\-]+/, '').trim();
-      s = s.replace(/^\d{1,3}[\s _\-]+(?=\S)/, '').trim();
-      // 先頭・末尾のシステム名プレフィックス／サフィックス
+      // a) 先頭の汎用飾り（☆・★等 ※作品記号 ▽ は保持）とソート用インデックス（ひらがな・カタカナ1文字＋空白、または数字1〜3桁＋区切り記号・空白 ※英字1文字は保持）
+      s = s.replace(/^[☆★]+[\s\u3000_\-・]*(?=\S)/, '').trim();
+      s = s.replace(/^[●◆◇■□▲△▼◎○◈✦✧※♪♫]+[\s\u3000_\-]+(?=\S)/, '').trim();
+      s = s.replace(/^[\s\u3000_=・/／:：]+(?=\S)/, '').trim();
+      s = s.replace(/^[ぁ-んァ-ヶ][\s\u3000]+(?=\S)/, '').trim();
+      s = s.replace(/^(?:[0-9０-９]{1,3}(?:[_\-:：・\s\u3000]+|[.．](?![0-9０-９])[._\-:：・\s\u3000]*))(?=\S)/, '').trim();
+
+      // b) システム名・人数・配布形態・バージョン・更新日等のメタ情報を抽出して除去
       let m = RE_LEAD_SYS.exec(s);
       if (m && m[2].trim()) {
         const sys = matchTitleSystemToken(m[1]);
@@ -338,28 +371,56 @@
         const sys = matchTitleSystemToken(m[2]);
         if (sys) { if (!system) system = sys; s = m[1].trim(); }
       }
-      // 括弧内の人数・システム・タグ・版・更新日
-      s = s.replace(RE_TITLE_PLAYERS, '');
-      s = s.replace(RE_TITLE_BRACKETS, (full, a, b, c, d) => {
-        const inner = (a || b || c || d || '').trim();
-        const sys = matchTitleSystemToken(inner);
-        if (sys) { if (!system) system = sys; return ''; }
-        return RE_BRACKET_NOISE.test(inner) ? '' : full;
+
+      let removedSuffix = false;
+      const beforeBrackets = s;
+      s = s.replace(RE_TITLE_BRACKETS, (full, a, b, c, d, offset, whole) => {
+        const innerRaw = (a || b || c || d || '').trim();
+        const innerNorm = innerRaw.normalize('NFKC').trim();
+        const isAtTail = (offset + full.length >= whole.length) || /^[\s_]*$/.test(whole.slice(offset + full.length));
+        const sys = extractSystemFromBracketText(innerNorm);
+        if (sys && !system) system = sys;
+        const ppl = extractPlayerCountFromBracketText(innerNorm);
+        if (ppl && !playerCount) playerCount = ppl;
+        if (sys || ppl || RE_BRACKET_NOISE.test(innerNorm)) {
+          if (isAtTail) removedSuffix = true;
+          return '';
+        }
+        return full;
       });
-      // 先頭・末尾の配布／版形態ワード
+      if (s !== beforeBrackets) {
+        s = s.replace(/[_\s\u3000]+$/, '');
+        if (removedSuffix) s = s.replace(/\s+[\-・/／:：]+$/, '');
+        s = s.trim();
+      }
+
+      const afterDup = s.replace(RE_TITLE_DUP_NUM_BRACKET, '');
+      if (afterDup !== s && afterDup.trim()) {
+        s = afterDup.replace(/[_\s\u3000]+$/, '').replace(/\s+[\-・/／:：]+$/, '').trim();
+      }
+
       if ((m = RE_LEAD_DIST_SEP.exec(s)) && m[1].trim()) s = m[1].trim();
       else if ((m = RE_LEAD_DIST_STRICT.exec(s)) && m[1].trim()) s = m[1].trim();
       if ((m = RE_TRAIL_DIST_SEP.exec(s)) && m[1].trim()) s = m[1].trim();
       else if ((m = RE_TRAIL_DIST_STRICT.exec(s)) && m[1].trim()) s = m[1].trim();
-      // 管理番号・バージョン・更新日・修正年表記
-      s = s.replace(/SPLL[-_]?\d+/gi, '');
-      s = s.replace(/(?:^|[\s_\-.])(?:ver\.?|version|v)\s*\d+(?:[.\-_]\d+)*[a-z]?(?=$|[\s_\-.)\]】）])/gi, '');
-      s = s.replace(/(?:[\s_\-]*)\d{4}[./\-]\d{1,2}(?:[./\-]\d{1,2})?(?:\s*(?:更新|修正|改訂)版?)?$/i, '');
-      s = s.replace(/(?:[\s_\-]*)(?:20\d{2}|\d{4,8})\s*(?:更新|修正|改訂)版?$/i, '');
-      s = s.replace(/(?:[\s_\-]*)(?:修正|改訂|更新)\s*(?:20\d{2}|\d{2,8}|版)?$/i, '');
-      s = s.replace(/(?:[\s_\-]*)\d{6,8}$/g, '');
-      s = s.replace(/[\s_\-]+(?:本文|本編|本篇|素材|立ち絵|NPC|マップ|BGM|ココフォリア|ccfolia|copy|追加|おまけ|特典|付録|部屋|room|data|データ|資料|概要|pdf|doc).*$/i, '');
-      s = s.replace(/^[\s_\-・~〜/／:：]+|[\s_\-・~〜/／:：]+$/g, '').trim();
+
+      const stripTrailNoise = re => {
+        const next = s.replace(re, '');
+        if (next !== s && next.trim()) {
+          s = next.replace(/[_\s\u3000]+$/, '').replace(/\s+[\-・/／:：]+$/, '').trim();
+        }
+      };
+      stripTrailNoise(/(?:[\s_\-]*)SPLL[-_]?\d+$/i);
+      stripTrailNoise(/(?:^|[\s_\-.])(?:ver\.?|version|v)\s*\d+(?:[.\-_]\d+)*[a-z]?(?=$|[\s_\-.)\]】）])/gi);
+      stripTrailNoise(/(?:[\s_\-]*)(?:20\d{2}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?|\d{1,2}\s*月\s*\d{1,2}\s*日)(?:\s*(?:更新|修正|改訂|版|分))?$/i);
+      stripTrailNoise(/(?:[\s_\-]*)\d{4}[./\-]\d{1,2}(?:[./\-]\d{1,2})?(?:\s*(?:更新|修正|改訂)版?)?$/i);
+      stripTrailNoise(/(?:[\s_\-]*)(?:20\d{2}|\d{4,8})\s*(?:更新|修正|改訂)版?$/i);
+      stripTrailNoise(/(?:[\s_\-]*)(?:修正|改訂|更新)\s*(?:20\d{2}|\d{2,8}|版)?$/i);
+      stripTrailNoise(/(?:[\s_\-]*)\d{6,8}$/g);
+      stripTrailNoise(/[\s_\-]+(?:本文|本編|本篇|素材|立ち絵|NPC|マップ|BGM|ココフォリア|ccfolia|copy|追加|おまけ|特典|付録|部屋|room|data|データ|資料|概要|pdf|doc).*$/i);
+
+      // c) 末尾の露出した空白・アンダースコアのみ整理（タイトル固有の -Remake- や ～...～ や ！ ？ ▽ は絶対に削らない）
+      s = s.replace(/^[\s\u3000_]+|[\s\u3000_]+$/g, '');
       if (s === prev) break;
     }
     if ((!s || isGenericRoleTitle(s)) && parentName && !isCategoryFolderName(parentName)) {
@@ -367,9 +428,10 @@
       if (pRes.title && !isGenericRoleTitle(pRes.title)) {
         s = pRes.title;
         if (!system && pRes.system) system = pRes.system;
+        if (!playerCount && pRes.playerCount) playerCount = pRes.playerCount;
       }
     }
-    return { title: s, system };
+    return { title: s, system, playerCount };
   }
 
   function cleanseTitle(raw, parentName) {

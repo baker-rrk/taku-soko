@@ -1,8 +1,14 @@
 // Electron のメインプロセス。ローカルファイルを扱うため、レンダラーで Node.js（fs / path / shell）を使えるようにしてある。
 const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
+const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const util = require('util');
+const zlib = require('zlib');
 const ccf = require('./ccfolia/main/ccf_main.js');   // ココフォリア特化ツールのメインプロセス側（_TRPG_Data・zipview://・PDFポップアウトIPC・開くダイアログ）
+
+const gzipAsync = util.promisify(zlib.gzip);
+const gunzipAsync = util.promisify(zlib.gunzip);
 
 // レンダラーで Node.js を直接使うための設定（旧仕様のまま維持：preload を介さず require('fs') などを使う）
 const WEB_PREFERENCES = {
@@ -114,6 +120,8 @@ ipcMain.on('app:confirm-close', () => {
 });
 
 app.whenReady().then(() => {
+  if (typeof ccf.registerTakuFsIpc === 'function') ccf.registerTakuFsIpc();
+  if (typeof ccf.registerTakuCodecZipIpc === 'function') ccf.registerTakuCodecZipIpc();
   ccfMain = ccf.setup({ appDir: __dirname, dataRoot: DATA_ROOT, getMainWindow: () => mainWindow, webPreferences: WEB_PREFERENCES });
   createWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
@@ -426,6 +434,376 @@ ipcMain.handle('cloud:pick-sync-folder', async (event) => {
     };
   }
   return { ok: true, path: chosen };
+});
+
+// ===== ローカル _TRPG_Data 非同期GZIP・容量診断・一括スリム化IPC =====
+ipcMain.handle('taku:disk-gzip-compress', async (_event, input) => {
+  const buf = Buffer.isBuffer(input)
+    ? input
+    : (typeof input === 'string'
+      ? Buffer.from(input, 'utf8')
+      : Buffer.from(input && input.buffer ? input.buffer : (input || []), input && input.byteOffset ? input.byteOffset : 0, input && input.byteLength != null ? input.byteLength : undefined));
+  return await gzipAsync(buf, { level: 6 });
+});
+
+ipcMain.handle('taku:disk-gzip-decompress', async (_event, input) => {
+  const buf = Buffer.isBuffer(input)
+    ? input
+    : Buffer.from(input && input.buffer ? input.buffer : (input || []), input && input.byteOffset ? input.byteOffset : 0, input && input.byteLength != null ? input.byteLength : undefined);
+  if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) return buf;
+  return await gunzipAsync(buf);
+});
+
+async function statSafe(p) {
+  try { return await fs.promises.stat(p); } catch (_) { return null; }
+}
+
+async function writeBufferAtomic(filePath, buf) {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpFile = filePath + '.tmp.' + Date.now() + '.' + Math.random().toString(36).slice(2, 6);
+  try {
+    await fs.promises.writeFile(tmpFile, buf);
+    try {
+      await fs.promises.rename(tmpFile, filePath);
+    } catch (_renErr) {
+      await fs.promises.writeFile(filePath, buf);
+      try { await fs.promises.unlink(tmpFile); } catch (_) {}
+    }
+  } catch (e) {
+    try { await fs.promises.unlink(tmpFile); } catch (_) {}
+    throw e;
+  }
+}
+
+async function walkDirBytes(dirPath, skipChildNames) {
+  let bytes = 0;
+  let count = 0;
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch (_) {
+    return { bytes: 0, count: 0 };
+  }
+  const skipSet = skipChildNames instanceof Set ? skipChildNames : null;
+  for (const ent of entries) {
+    if (!ent || !ent.name) continue;
+    if (skipSet && skipSet.has(ent.name)) continue;
+    const full = path.join(dirPath, ent.name);
+    if (ent.isDirectory()) {
+      const sub = await walkDirBytes(full, null);
+      bytes += sub.bytes;
+      count += sub.count;
+    } else if (ent.isFile()) {
+      const st = await statSafe(full);
+      if (st && st.isFile()) {
+        bytes += st.size;
+        count++;
+      }
+    }
+  }
+  return { bytes, count };
+}
+
+function buildKeepProjectKeySet(opts) {
+  const raw = Array.isArray(opts && opts.keepProjectKeys) ? opts.keepProjectKeys : [];
+  const live = Array.isArray(opts && opts.liveScenarioIds) ? opts.liveScenarioIds : [];
+  const set = new Set();
+  const add = v => {
+    const s = String(v || '').trim();
+    if (!s) return;
+    set.add(s);
+    set.add(s.replace(/[^A-Za-z0-9._-]/g, '_'));
+  };
+  raw.forEach(add);
+  live.forEach(add);
+  if (set.size > 0) {
+    ['_default', 'default', 'index', 'library', 'cutins', 'common'].forEach(k => set.add(k));
+  }
+  return set;
+}
+
+async function computeLocalStorageStats(opts) {
+  const o = opts || {};
+  const keepProjectKeys = buildKeepProjectKeySet(o);
+  const pinnedShas = new Set((Array.isArray(o.pinnedCloudShas) ? o.pinnedCloudShas : []).map(s => String(s || '').toLowerCase()).filter(Boolean));
+
+  const indexFile = path.join(DATA_ROOT, 'index_state.json');
+  const indexSt = await statSafe(indexFile);
+  const hasValidIndex = !!(indexSt && indexSt.isFile() && indexSt.size > 10);
+
+  const scenariosDir = path.join(DATA_ROOT, 'scenarios');
+  const scenariosDirSt = await statSafe(scenariosDir);
+  const hasScenariosDir = !!(scenariosDirSt && scenariosDirSt.isDirectory());
+
+  // 1) ローカル3世代バックアップ
+  const backups = { totalBytes: 0, totalCount: 0, legacyBytes: 0, legacyCount: 0, gzBytes: 0, gzCount: 0, hasGzBackup1: false };
+  const backupNames = new Set();
+  for (let i = 1; i <= 3; i++) {
+    const legName = `backup_${i}.json`;
+    const gzName = `backup_${i}.json.gz`;
+    backupNames.add(legName);
+    backupNames.add(gzName);
+    const stLeg = await statSafe(path.join(DATA_ROOT, legName));
+    if (stLeg && stLeg.isFile()) {
+      backups.legacyBytes += stLeg.size;
+      backups.legacyCount++;
+      backups.totalBytes += stLeg.size;
+      backups.totalCount++;
+    }
+    const stGz = await statSafe(path.join(DATA_ROOT, gzName));
+    if (stGz && stGz.isFile()) {
+      backups.gzBytes += stGz.size;
+      backups.gzCount++;
+      backups.totalBytes += stGz.size;
+      backups.totalCount++;
+      if (i === 1 && stGz.size > 0) backups.hasGzBackup1 = true;
+    }
+  }
+
+  // 2) シナリオ個別詳細 (_TRPG_Data/scenarios/)
+  const scenarios = { totalBytes: 0, totalCount: 0, uncompressedBytes: 0, uncompressedCount: 0, compressedBytes: 0, compressedCount: 0 };
+  if (hasScenariosDir) {
+    try {
+      const scFiles = await fs.promises.readdir(scenariosDir, { withFileTypes: true });
+      for (const ent of scFiles) {
+        if (!ent || !ent.isFile()) continue;
+        const st = await statSafe(path.join(scenariosDir, ent.name));
+        if (!st || !st.isFile()) continue;
+        scenarios.totalBytes += st.size;
+        scenarios.totalCount++;
+        if (/\.json\.gz$/i.test(ent.name)) {
+          scenarios.compressedBytes += st.size;
+          scenarios.compressedCount++;
+        } else if (/\.json$/i.test(ent.name) && !ent.name.includes('.tmp.')) {
+          scenarios.uncompressedBytes += st.size;
+          scenarios.uncompressedCount++;
+        }
+      }
+    } catch (_) {}
+  }
+
+  // 3) ココフォリア部屋JSON (_TRPG_Data/ccfolia/projects/)
+  const ccfoliaProjects = { totalBytes: 0, totalCount: 0, orphanBytes: 0, orphanCount: 0 };
+  const ccfProjectsDir = path.join(DATA_ROOT, 'ccfolia', 'projects');
+  try {
+    const pFiles = await fs.promises.readdir(ccfProjectsDir, { withFileTypes: true });
+    for (const ent of pFiles) {
+      if (!ent || !ent.isFile()) continue;
+      const st = await statSafe(path.join(ccfProjectsDir, ent.name));
+      if (!st || !st.isFile()) continue;
+      ccfoliaProjects.totalBytes += st.size;
+      ccfoliaProjects.totalCount++;
+      if (keepProjectKeys.size > 0 && /\.json$/i.test(ent.name) && !ent.name.startsWith('_') && !ent.name.includes('.tmp.')) {
+        const stem = ent.name.replace(/\.json$/i, '');
+        if (!keepProjectKeys.has(stem)) {
+          ccfoliaProjects.orphanBytes += st.size;
+          ccfoliaProjects.orphanCount++;
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 4) クラウドキャッシュ (_TRPG_Data/cloud_cache/)
+  const cloudCache = { totalBytes: 0, totalCount: 0, releasableBytes: 0, releasableCount: 0, pinnedBytes: 0, pinnedCount: 0 };
+  const cloudCacheDirPath = path.join(DATA_ROOT, 'cloud_cache');
+  try {
+    const cFiles = await fs.promises.readdir(cloudCacheDirPath, { withFileTypes: true });
+    for (const ent of cFiles) {
+      if (!ent || !ent.isFile()) continue;
+      const st = await statSafe(path.join(cloudCacheDirPath, ent.name));
+      if (!st || !st.isFile()) continue;
+      cloudCache.totalBytes += st.size;
+      cloudCache.totalCount++;
+      const lower = ent.name.toLowerCase();
+      if (pinnedShas.has(lower) || lower.includes('.tmp_')) {
+        cloudCache.pinnedBytes += st.size;
+        cloudCache.pinnedCount++;
+      } else {
+        cloudCache.releasableBytes += st.size;
+        cloudCache.releasableCount++;
+      }
+    }
+  } catch (_) {}
+
+  // 5) 旧移行残骸（autosave_state.json / backup_before_split_v2.json）
+  const legacyNames = ['autosave_state.json', 'backup_before_split_v2.json'];
+  const legacyMigration = { totalBytes: 0, totalCount: 0, safeToDelete: hasValidIndex && hasScenariosDir, files: [] };
+  for (const fn of legacyNames) {
+    const st = await statSafe(path.join(DATA_ROOT, fn));
+    if (st && st.isFile()) {
+      legacyMigration.totalBytes += st.size;
+      legacyMigration.totalCount++;
+      legacyMigration.files.push({ name: fn, bytes: st.size });
+    }
+  }
+
+  // 6) その他（index_state.json、docs、images、ccfoliaその他）
+  const skipRoot = new Set(['scenarios', 'cloud_cache', 'ccfolia', 'index_state.json', ...backupNames, ...legacyNames]);
+  const otherRoot = await walkDirBytes(DATA_ROOT, skipRoot);
+  const otherCcf = await walkDirBytes(path.join(DATA_ROOT, 'ccfolia'), new Set(['projects']));
+  const indexBytes = indexSt && indexSt.isFile() ? indexSt.size : 0;
+  const other = {
+    totalBytes: otherRoot.bytes + otherCcf.bytes + indexBytes,
+    totalCount: otherRoot.count + otherCcf.count + (indexBytes > 0 ? 1 : 0),
+    indexStateBytes: indexBytes
+  };
+
+  const totalBytes = backups.totalBytes + scenarios.totalBytes + ccfoliaProjects.totalBytes + cloudCache.totalBytes + legacyMigration.totalBytes + other.totalBytes;
+  const estimatedReclaimableBytes =
+    (legacyMigration.safeToDelete ? legacyMigration.totalBytes : 0) +
+    backups.legacyBytes +
+    ccfoliaProjects.orphanBytes +
+    cloudCache.releasableBytes +
+    Math.round(scenarios.uncompressedBytes * 0.78);
+
+  return {
+    ok: true,
+    dataRoot: DATA_ROOT,
+    totalBytes,
+    estimatedReclaimableBytes,
+    hasValidIndex,
+    backups,
+    scenarios,
+    ccfoliaProjects,
+    cloudCache,
+    legacyMigration,
+    other
+  };
+}
+
+ipcMain.handle('taku:get-local-storage-stats', async (_event, opts) => {
+  try {
+    return await computeLocalStorageStats(opts);
+  } catch (e) {
+    return { ok: false, message: e && e.message ? e.message : String(e) };
+  }
+});
+
+ipcMain.handle('taku:compact-local-storage', async (_event, opts) => {
+  const o = opts || {};
+  try {
+    const statsBefore = await computeLocalStorageStats(o);
+    const keepProjectKeys = buildKeepProjectKeySet(o);
+    const pinnedShas = new Set((Array.isArray(o.pinnedCloudShas) ? o.pinnedCloudShas : []).map(s => String(s || '').toLowerCase()).filter(Boolean));
+
+    let compactedScenariosCount = 0;
+    let scenarioBytesSaved = 0;
+    let deletedLegacyCount = 0;
+    let deletedBackupCount = 0;
+    let deletedOrphanProjectsCount = 0;
+    let deletedCloudCacheCount = 0;
+
+    // 1) scenarios/*.json -> *.json.gz 一括再圧縮
+    if (o.compactScenarios !== false) {
+      const scenariosDir = path.join(DATA_ROOT, 'scenarios');
+      let entries = [];
+      try { entries = await fs.promises.readdir(scenariosDir, { withFileTypes: true }); } catch (_) {}
+      const jsonFiles = entries.filter(ent => ent && ent.isFile() && /\.json$/i.test(ent.name) && !ent.name.includes('.tmp.'));
+      const CONC = 8;
+      let idx = 0;
+      await Promise.all(Array.from({ length: Math.min(CONC, jsonFiles.length) }, async () => {
+        while (idx < jsonFiles.length) {
+          const ent = jsonFiles[idx++];
+          const srcPath = path.join(scenariosDir, ent.name);
+          const gzPath = srcPath + '.gz';
+          try {
+            const rawBuf = await fs.promises.readFile(srcPath);
+            if (!rawBuf || !rawBuf.length) continue;
+            const gzBuf = await gzipAsync(rawBuf, { level: 6 });
+            await writeBufferAtomic(gzPath, gzBuf);
+            const gzSt = await statSafe(gzPath);
+            if (gzSt && gzSt.isFile() && gzSt.size > 0) {
+              await fs.promises.unlink(srcPath);
+              compactedScenariosCount++;
+              scenarioBytesSaved += Math.max(0, rawBuf.length - gzSt.size);
+            }
+          } catch (_) {}
+        }
+      }));
+    }
+
+    // 2) 旧移行残骸（index_state.json と scenarios/ が正常に存在する場合のみ安全削除）
+    if (o.cleanLegacyMigration !== false && statsBefore.legacyMigration && statsBefore.legacyMigration.safeToDelete) {
+      for (const fn of ['autosave_state.json', 'backup_before_split_v2.json']) {
+        const p = path.join(DATA_ROOT, fn);
+        const st = await statSafe(p);
+        if (st && st.isFile()) {
+          try {
+            await fs.promises.unlink(p);
+            deletedLegacyCount++;
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 3) 旧非圧縮バックアップ（backup_1.json.gz が正常存在する場合のみ削除）
+    if (o.cleanLegacyBackups !== false) {
+      const gz1St = await statSafe(path.join(DATA_ROOT, 'backup_1.json.gz'));
+      if (gz1St && gz1St.isFile() && gz1St.size > 0) {
+        for (let i = 1; i <= 3; i++) {
+          const p = path.join(DATA_ROOT, `backup_${i}.json`);
+          const st = await statSafe(p);
+          if (st && st.isFile()) {
+            try {
+              await fs.promises.unlink(p);
+              deletedBackupCount++;
+            } catch (_) {}
+          }
+        }
+      }
+    }
+
+    // 4) 孤立した ccfolia/projects/*.json
+    if (o.cleanOrphanProjects !== false && keepProjectKeys.size > 0) {
+      const ccfProjectsDir = path.join(DATA_ROOT, 'ccfolia', 'projects');
+      let entries = [];
+      try { entries = await fs.promises.readdir(ccfProjectsDir, { withFileTypes: true }); } catch (_) {}
+      for (const ent of entries) {
+        if (!ent || !ent.isFile() || !/\.json$/i.test(ent.name) || ent.name.startsWith('_') || ent.name.includes('.tmp.')) continue;
+        const stem = ent.name.replace(/\.json$/i, '');
+        if (!keepProjectKeys.has(stem)) {
+          try {
+            await fs.promises.unlink(path.join(ccfProjectsDir, ent.name));
+            deletedOrphanProjectsCount++;
+          } catch (_) {}
+        }
+      }
+    }
+
+    // 5) 未ピン留めシナリオの cloud_cache/
+    if (o.cleanUnpinnedCloudCache !== false) {
+      const cloudCacheDirPath = path.join(DATA_ROOT, 'cloud_cache');
+      let entries = [];
+      try { entries = await fs.promises.readdir(cloudCacheDirPath, { withFileTypes: true }); } catch (_) {}
+      for (const ent of entries) {
+        if (!ent || !ent.isFile()) continue;
+        const lower = ent.name.toLowerCase();
+        if (pinnedShas.has(lower) || lower.includes('.tmp_')) continue;
+        try {
+          await fs.promises.unlink(path.join(cloudCacheDirPath, ent.name));
+          deletedCloudCacheCount++;
+        } catch (_) {}
+      }
+    }
+
+    const statsAfter = await computeLocalStorageStats(o);
+    return {
+      ok: true,
+      beforeTotalBytes: statsBefore.totalBytes,
+      afterTotalBytes: statsAfter.totalBytes,
+      freedBytes: Math.max(0, statsBefore.totalBytes - statsAfter.totalBytes),
+      compactedScenariosCount,
+      scenarioBytesSaved,
+      deletedLegacyCount,
+      deletedBackupCount,
+      deletedOrphanProjectsCount,
+      deletedCloudCacheCount,
+      statsBefore,
+      statsAfter
+    };
+  } catch (e) {
+    return { ok: false, message: e && e.message ? e.message : String(e) };
+  }
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

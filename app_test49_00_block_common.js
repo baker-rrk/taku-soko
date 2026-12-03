@@ -2,13 +2,99 @@
  * 以前は公開情報側（04・08）とHO側（10）に同じ処理が2つずつあったものを、ここ1か所にまとめてある。
  * 片方だけ直して動きが食い違う、という事故を防ぐため、サブ項目・並べ替え・書式の処理は必ずここを通す。 */
 
-// ----- サブ項目（サブタイトル＋本文のペア） -----
-const SUB_FIELD = { title: 'title', text: 'val', style: 'style' };   // 画面側の種類名 → データの項目名
-const newSub = () => ({ title: '', val: '', style: 'plain' });
-// サブ項目の編集UI。attrs(kind, i) が、各画面の操作用の属性文字列を返す（kind: title / text / style / del / add）
+// ----- サブ項目（通常テキスト / 分割線 / 画像） -----
+const SUB_FIELD = { title: 'title', text: 'val', style: 'style', url: 'previewUrl' };   // 画面側の種類名 → データの項目名
+const SUB_STYLE_OPTIONS = [
+  ['underline', '下線'],
+  ['bold_underline', '太字+下線'],
+  ['bold', '太字'],
+  ['normal', '通常文字']
+];
+function normalizeSubStyle(v) {
+  if (v === 'underline' || v === 'bold_underline' || v === 'bold') return v;
+  if (v === 'normal' || v === 'plain' || v === 'default') return 'normal';
+  return 'underline';
+}
+function formatSubTitle(title, style) {
+  const t = String(title == null ? '' : title).trim();
+  if (!t) return '';
+  const st = normalizeSubStyle(style);
+  if (st === 'normal') return t;
+  if (st === 'bold') return `**${t}**`;
+  if (st === 'bold_underline') return `__**${t}**__`;
+  return `__${t}__`;
+}
+if (typeof window !== 'undefined') {
+  window.normalizeSubStyle = normalizeSubStyle;
+  window.formatSubTitle = formatSubTitle;
+}
+const newSub = () => ({ title: '', val: '', style: 'underline' });
+const newSubSplit = () => ({ type: 'split' });
+const newSubImage = (previewUrl = '', file = null) => {
+  const o = { type: 'image', previewUrl: previewUrl == null ? '' : String(previewUrl) };
+  if (file) o.file = file;
+  return o;
+};
+const isSubSplit = s => !!(s && (s.type === 'split' || s.type === 'divider'));
+const isSubImage = s => !!(s && s.type === 'image');
+function sanitizeSubItems(list) {
+  const toS = v => (v == null ? '' : String(v));
+  return (Array.isArray(list) ? list : []).filter(o => o && typeof o === 'object').map(o => {
+    if (o.type === 'split' || o.type === 'divider') return { type: 'split' };
+    if (o.type === 'image') {
+      const im = { type: 'image', previewUrl: toS(o.previewUrl) };
+      if (o.file instanceof Blob) im.file = o.file;
+      return im;
+    }
+    return { title: toS(o.title), val: toS(o.val), style: normalizeSubStyle(o.style) };
+  });
+}
+function stripBlockFiles(b) {
+  if (!b || typeof b !== 'object') return b;
+  const out = { ...b, file: null };
+  if (Array.isArray(b.subItems)) {
+    out.subItems = b.subItems.map(s => (s && typeof s === 'object' && 'file' in s) ? { ...s, file: null } : s);
+  }
+  return out;
+}
+// サブ項目の編集UI。attrs(kind, i) が、各画面の操作用の属性文字列を返す
+// kind: title / text / style / del / up / down / add / add-split / add-img / ins-text / ins-split / ins-img / img-pick / img-file / img-url / img-clear / img-gallery
 function subItemsEditorHtml(subs, attrs) {
-  const rows = (subs || []).map((s, i) => `<div class="sub-item" data-si="${i}"><div class="sub-item-head"><input type="text" ${attrs('title', i)} value="${escapeHTML(s.title)}" placeholder="サブタイトル（小見出し）"><select ${attrs('style', i)} title="サブタイトルの表記（引用の外に出ます）"><option value="plain" ${s.style === 'bold' ? '' : 'selected'}>通常文字</option><option value="bold" ${s.style === 'bold' ? 'selected' : ''}>太字</option></select><button type="button" class="btn-sort btn-danger" ${attrs('del', i)}>✕ 削除</button></div><textarea ${attrs('text', i)} placeholder="サブ項目の本文">${escapeHTML(s.val)}</textarea></div>`).join('');
-  return rows + `<button type="button" class="btn btn-secondary btn-sm sub-add" ${attrs('add', -1)}>＋ サブ項目を追加</button>`;
+  const list = Array.isArray(subs) ? subs : [];
+  const insBar = idx => `<div class="sub-insert-bar"><span class="sub-insert-line"></span><div class="sub-insert-btns"><button type="button" class="sub-ins-btn" ${attrs('ins-text', idx)} title="ここにサブ項目を挿入">＋ サブ項目</button><button type="button" class="sub-ins-btn" ${attrs('ins-split', idx)} title="ここに分割線を挿入">― 分割線を挿入</button><button type="button" class="sub-ins-btn" ${attrs('ins-img', idx)} title="ここに画像を挿入">🖼️ 画像を挿入</button></div><span class="sub-insert-line"></span></div>`;
+  const sortBtns = i => `<button type="button" class="btn-sort" ${attrs('up', i)} aria-label="上へ移動" title="上へ移動"${i === 0 ? ' disabled' : ''}>▲</button><button type="button" class="btn-sort" ${attrs('down', i)} aria-label="下へ移動" title="下へ移動"${i === list.length - 1 ? ' disabled' : ''}>▼</button><button type="button" class="btn-sort btn-danger" ${attrs('del', i)}>✕ 削除</button>`;
+  const rows = list.map((s, i) => {
+    const before = insBar(i);
+    if (isSubSplit(s)) {
+      return before + `<div class="sub-item sub-item-split" data-si="${i}"><div class="sub-item-head sub-split-head"><span class="sub-split-label">― ✂️ 分割線（ここから次のメッセージ）</span><span class="sub-sort-controls">${sortBtns(i)}</span></div></div>`;
+    }
+    if (isSubImage(s)) {
+      const hasImg = !!(s.file || (s.previewUrl && String(s.previewUrl).trim()));
+      const urlVal = (s.previewUrl && !s.file && /^https?:\/\//i.test(s.previewUrl)) ? escapeHTML(s.previewUrl) : '';
+      const thumbHtml = s.previewUrl
+        ? `<br><img ${typeof imgAttr === 'function' ? imgAttr(s.previewUrl) : `src="${escapeHTML(typeof imgSrc === 'function' ? imgSrc(s.previewUrl) : s.previewUrl)}"`} class="image-preview-thumb sub-image-thumb" alt="">`
+        : '';
+      return before + `<div class="sub-item sub-item-image" data-si="${i}">
+        <div class="sub-item-head sub-img-head">
+          <span class="sub-img-title">🖼️ 画像${hasImg ? ' <span class="type-badge has-val">🟢 画像あり</span>' : ''}</span>
+          <span class="sub-sort-controls"><button type="button" class="btn-sort" ${attrs('img-gallery', i)} title="登録素材から選ぶ">選ぶ</button>${sortBtns(i)}</span>
+        </div>
+        <div class="drop-zone sub-drop-zone" ${attrs('img-pick', i)} title="クリックで選択／ここへドラッグ＆ドロップ">
+          <span>${s.file ? `📁 ${escapeHTML(s.file.name)}` : '📷 画像をここにドラッグ＆ドロップ、またはクリックして選択（複数可）'}</span>
+          <input type="file" accept="image/*" multiple style="display:none;" ${attrs('img-file', i)}>
+          ${thumbHtml}
+        </div>
+        <div class="sub-img-url-row">
+          <input type="url" ${attrs('img-url', i)} value="${urlVal}" placeholder="🔗 画像URLを直接入力 (https://...)">
+          ${hasImg ? `<button type="button" class="btn btn-secondary btn-danger btn-xs" ${attrs('img-clear', i)}>🗑️ 画像を解除</button>` : ''}
+        </div>
+      </div>`;
+    }
+    const curStyle = normalizeSubStyle(s.style);
+    const styleOpts = SUB_STYLE_OPTIONS.map(([v, l]) => `<option value="${v}"${curStyle === v ? ' selected' : ''}>${l}</option>`).join('');
+    return before + `<div class="sub-item" data-si="${i}"><div class="sub-item-head"><input type="text" ${attrs('title', i)} value="${escapeHTML(s.title)}" placeholder="サブタイトル（小見出し）"><select ${attrs('style', i)} title="サブタイトルの表記（引用の外に出ます）">${styleOpts}</select><span class="sub-sort-controls">${sortBtns(i)}</span></div><textarea ${attrs('text', i)} placeholder="サブ項目の本文">${escapeHTML(s.val)}</textarea></div>`;
+  }).join('');
+  return rows + `<div class="sub-add-bar"><button type="button" class="btn btn-secondary btn-sm sub-add" ${attrs('add', -1)}>＋ サブ項目を追加</button><button type="button" class="btn btn-secondary btn-sm sub-add" ${attrs('add-split', -1)}>― 分割線を挿入</button><button type="button" class="btn btn-secondary btn-sm sub-add" ${attrs('add-img', -1)}>🖼️ 画像を挿入</button></div>`;
 }
 
 // ----- 並べ替え -----
@@ -43,13 +129,20 @@ function mergeCcfRoomsList(baseRooms, incRooms) {
 const RE_TITLE_DUP_NUM_SUFFIX = /\s*[(（\[]\s*\d{1,2}\s*[)）\]]\s*$/;
 const RE_TITLE_DATE_SUFFIX = /[_\-\s ]*(?:20\d{2}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?|\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[./\-]\d{1,2}(?:[./\-]\d{1,2})?|\d{4,8}\s*(?:更新|修正|改訂|版)|(?:更新|修正|改訂)\s*20\d{2})(?:版|更新|修正|改訂|分)?/gi;
 function cleanseScenarioTitleExtras(raw) {
-  let s = String(raw == null ? '' : raw).normalize('NFKC').trim();
+  let s = String(raw == null ? '' : raw).trim();   // 保存用タイトルはNFKCせず全角記号（！・？・～等）をそのまま維持する
   if (!s) return '';
   const orig = s;
   for (let i = 0; i < 3; i++) {
     const prev = s;
-    s = s.replace(RE_TITLE_DUP_NUM_SUFFIX, '').trim();
-    s = s.replace(RE_TITLE_DATE_SUFFIX, '').replace(/[_\-\s]+$/, '').trim();
+    const afterDup = s.replace(RE_TITLE_DUP_NUM_SUFFIX, '');
+    if (afterDup !== s) {
+      s = afterDup.replace(/[_\s]+$/, '');
+    }
+    const afterDate = s.replace(RE_TITLE_DATE_SUFFIX, '');
+    if (afterDate !== s) {
+      s = afterDate.replace(/[_\s]+$/, '');
+    }
+    s = s.trim();
     if (s === prev) break;
   }
   return s || orig;
@@ -257,8 +350,24 @@ function mergeScenarioRecords(baseSc, incSc, opts) {
   if (!Array.isArray(res.fullBlockData) || !res.fullBlockData.length) {
     if (Array.isArray(secondary.fullBlockData) && secondary.fullBlockData.length) res.fullBlockData = secondary.fullBlockData;
   }
+  if (!Array.isArray(res.publicBlocks) || !res.publicBlocks.length) {
+    if (Array.isArray(secondary.publicBlocks) && secondary.publicBlocks.length) res.publicBlocks = secondary.publicBlocks;
+  }
   if (!Array.isArray(res.secretHOs) || !res.secretHOs.length) {
     if (Array.isArray(secondary.secretHOs) && secondary.secretHOs.length) res.secretHOs = secondary.secretHOs;
+  }
+  if (Array.isArray(primary.docTexts) || Array.isArray(secondary.docTexts)) {
+    const pDt = Array.isArray(primary.docTexts) ? primary.docTexts : [];
+    const sDt = Array.isArray(secondary.docTexts) ? secondary.docTexts : [];
+    res.docTexts = mergeUniqueArr(pDt, sDt, d => (d && typeof d === 'object') ? String(d.id || d.path || d.rel || d.name || '') : '');
+  }
+  ['localFiles', 'audioAssets', 'bookmarks'].forEach(k => {
+    if ((!Array.isArray(res[k]) || !res[k].length) && Array.isArray(secondary[k]) && secondary[k].length) {
+      res[k] = secondary[k];
+    }
+  });
+  if (Array.isArray(primary.usedAssetIds) || Array.isArray(secondary.usedAssetIds)) {
+    res.usedAssetIds = [...new Set([...(Array.isArray(primary.usedAssetIds) ? primary.usedAssetIds : []), ...(Array.isArray(secondary.usedAssetIds) ? secondary.usedAssetIds : [])].map(String).filter(Boolean))];
   }
   return res;
 }
@@ -374,7 +483,10 @@ function mergeBackupInto(base, inc) {
   const channels = upsert((b.channels || []).filter(x => x && x.id != null), n.channels, 'chAdded', 'chUpdated', (cur, it) => ({ ...cur, ...it }));
   const formats = upsert((b.formats || []).filter(x => x && x.id != null), n.formats, 'fmtAdded', 'fmtUpdated', (cur, it) => ({ ...cur, ...it }));
   const imageAssets = upsert((b.imageAssets || []).filter(x => x && x.id != null), n.imageAssets, 'imgAdded', 'imgUpdated', (cur, it) => ({ ...cur, ...it }));
-  const imageCategories = [...new Set([...(b.imageCategories || []), ...(n.imageCategories || [])])];   // 共通ギャラリーのカテゴリ：追加のみ
+  const imageCategories = [...new Set([...(b.imageCategories || []), ...(n.imageCategories || [])].map(c => String(c == null ? '' : c).trim()).filter(Boolean))];   // 共通ギャラリーのカテゴリ：追加のみ
+  const commonCats = (Array.isArray(b.commonCats) || Array.isArray(n.commonCats))
+    ? [...new Set([...(b.commonCats || []), ...(n.commonCats || [])].map(c => String(c == null ? '' : c).trim()).filter(Boolean))]
+    : undefined;
   const historyClearedAt = Math.max(Number(b.historyClearedAt) || 0, Number(n.historyClearedAt) || 0) || b.historyClearedAt;
   const key = h => h.date + '|' + h.title + '|' + h.channels, hm = new Map((b.history || []).filter(Boolean).map(h => [key(h), h]));
   const clearedIso = historyClearedAt ? new Date(historyClearedAt).toISOString() : '';
@@ -384,6 +496,7 @@ function mergeBackupInto(base, inc) {
   (n.scenarios || []).forEach(s => { if (s && !retiredScenIds.has(s.id)) delete dsc[s.id]; }); (n.channels || []).forEach(c => { if (c) delete dch[c.id]; });   // ファイルに含まれるものは、削除済みの記録を外して戻す
   retiredScenIds.forEach(rid => { dsc[rid] = Date.now(); });
   const mergedObj = { ...b, scenarios, channels, formats, imageAssets, imageCategories, history, deletedScenarios: dsc, deletedChannels: dch };
+  if (commonCats !== undefined) mergedObj.commonCats = commonCats;
   if (historyClearedAt !== undefined) mergedObj.historyClearedAt = historyClearedAt;
   if (Array.isArray(b.unlinkedCcfRooms) || Array.isArray(n.unlinkedCcfRooms)) {
     mergedObj.unlinkedCcfRooms = mergeCcfRoomsList(b.unlinkedCcfRooms, n.unlinkedCcfRooms);
@@ -440,3 +553,175 @@ const sanitizeDocs = list => (Array.isArray(list) ? list : []).filter(x => x && 
 }).filter(x => !!(x.name || x.rel || x.path || x.ref || x.cloudSha));
 const addCategory = (cats, name) => { const n = String(name).trim(); if (n && !cats.includes(n)) cats.push(n); return n; };
 const uniqueCategory = (cats, base) => { let n = base, i = 2; while (cats.includes(n)) n = base + ' ' + i++; return n; };
+
+// ----- 文字化け検出・残存文字化け除去（診断・自動修復で共通利用） -----
+const RE_MOJI_CTRL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
+const RE_MOJI_ISO2022 = /\x1B[\$\(][B@J]|[\uFFFD].*B$/m;
+const RE_MOJI_HALF_INTERLEAVED = /(?:[\uFF61-\uFF65][\uFF66-\uFF9F]|[\uFF66-\uFF9F][\uFF61-\uFF65]){2,}/;
+const RE_MOJI_HALF_SYM_ALT = /(?:[\uFF61-\uFF9F][#$%&*+/<=>@\\^_`{|}~\u0080-\u024F\uFF61-\uFF65]|[#\$%&*+/<=>@\\^_`{|}~\u0080-\u024F\uFF61-\uFF65][\uFF61-\uFF9F]){2,}/;
+const RE_MOJI_HALF_CLUSTER = /[\uFF61-\uFF9F#$%&*+<=>@\\^_`{|}~\u0080-\u024F]{5,}/g;
+const RE_MOJI_LATIN_UTF8 = /(?:[\u00C0-\u00FF][\u0080-\u024F\u0152\u0153\u0160\u0161\u0178\u017D\u017E\u0192\u20AC]){2,}/;
+const RE_MOJI_JP = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/;
+
+function isHalfKataSymbolCluster(chunk) {
+  const halfCount = (chunk.match(/[\uFF66-\uFF9F]/g) || []).length;
+  const symCount = (chunk.match(/[#\$%&*+<=>@\\^_`{|}~\u0080-\u024F\uFF61-\uFF65]/g) || []).length;
+  return halfCount >= 2 && symCount >= 2;
+}
+function hasHalfKataMojibake(s) {
+  if (RE_MOJI_HALF_INTERLEAVED.test(s) || RE_MOJI_HALF_SYM_ALT.test(s)) return true;
+  const m = s.match(RE_MOJI_HALF_CLUSTER);
+  return !!(m && m.some(isHalfKataSymbolCluster));
+}
+function isMojibakeText(rawStr, opts) {
+  const s = String(rawStr == null ? '' : rawStr);
+  if (!s.trim()) return false;
+  if (opts && opts.allowUrlOnly && /^(?:https?:\/\/\S+[\s\r\n]*)+$/i.test(s.trim())) return false;
+  if (/^PK[\x03\x04\uFFFD]/.test(s)) return true;
+  if (/\uFFFD/.test(s)) return true;
+  if (RE_MOJI_CTRL.test(s)) return true;
+  if (RE_MOJI_ISO2022.test(s)) return true;
+  if (hasHalfKataMojibake(s)) return true;
+  const hasJp = RE_MOJI_JP.test(s);
+  if (hasJp && /[\uAC00-\uD7AF]/.test(s)) return true;
+  const normSpace = s.replace(/[\u00A0\u00B0\u00B1\u00D7\u00F7]/g, ' ');
+  if (RE_MOJI_LATIN_UTF8.test(normSpace)) return true;
+  if (hasJp && /[\u0080-\u024F]{2,}/.test(normSpace)) return true;
+  return false;
+}
+function isNoteMojibake(rawStr) {
+  return isMojibakeText(rawStr, { allowUrlOnly: true });
+}
+function isGarbageSynopsisText(rawStr) {
+  const s = String(rawStr == null ? '' : rawStr).trim();
+  if (!s) return false;
+  if (isMojibakeText(s)) return true;
+  const norm = s.normalize('NFKC').replace(/\s+/g, ' ').trim();
+  if (/^(?:TRPG|タイトル|開始)(?:\s*[/／|｜・,、\s]+\s*(?:TRPG|タイトル|開始))*$/i.test(norm)) return true;
+  if (norm.length <= 24 && /(?:TRPG\s*[/／]\s*タイトル|タイトル\s*[/／]\s*開始)/.test(norm)) return true;
+  return false;
+}
+function sanitizeMojibakeString(rawStr, opts) {
+  let s = String(rawStr == null ? '' : rawStr);
+  if (!s.trim()) return '';
+  if (/^PK[\x03\x04\uFFFD]/.test(s)) return '';
+  if (opts && opts.isSynopsis) {
+    const norm = s.trim().normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (/^(?:TRPG|タイトル|開始)(?:\s*[/／|｜・,、\s]+\s*(?:TRPG|タイトル|開始))*$/i.test(norm)) return '';
+    if (norm.length <= 24 && /(?:TRPG\s*[/／]\s*タイトル|タイトル\s*[/／]\s*開始)/.test(norm)) return '';
+  }
+  s = s
+    .replace(/\uFFFD+/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]+/g, '')
+    .replace(/[\uE000-\uF8FF]+/g, '')
+    .replace(/\x1B[\$\(][B@J]/g, '');
+  s = s
+    .replace(new RegExp(RE_MOJI_HALF_INTERLEAVED.source, 'g'), '')
+    .replace(new RegExp(RE_MOJI_HALF_SYM_ALT.source, 'g'), '')
+    .replace(RE_MOJI_HALF_CLUSTER, chunk => (isHalfKataSymbolCluster(chunk) ? '' : chunk));
+  s = s.replace(new RegExp(RE_MOJI_LATIN_UTF8.source, 'g'), '');
+  if (RE_MOJI_JP.test(s)) {
+    s = s.replace(/[\uAC00-\uD7AF]+/g, '');
+    s = s.replace(/[^\S\n]*[\u0080-\u009F\u00A1-\u00AF\u00B2-\u00D6\u00D8-\u00F6\u00F8-\u024F]{2,}/g, '');
+  }
+  s = s.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  if (!s) return '';
+  if (isMojibakeText(s, opts) || (opts && opts.isSynopsis && isGarbageSynopsisText(s))) return '';
+  return s;
+}
+function inspectAndRepairScenarioMojibake(sc, applyRepair) {
+  if (!sc || typeof sc !== 'object') return { targets: [], cleared: false, needSynopsisRepair: false };
+  const targets = [];
+  const addTarget = name => { if (name && !targets.includes(name)) targets.push(name); };
+  let cleared = false, needSynopsisRepair = false;
+
+  const checkStr = (obj, key, targetName, opts) => {
+    if (!obj || typeof obj[key] !== 'string' || !obj[key]) return;
+    const isSyn = !!(opts && opts.isSynopsis);
+    const bad = isSyn ? isGarbageSynopsisText(obj[key]) : isMojibakeText(obj[key], { allowUrlOnly: true });
+    if (!bad) return;
+    if (targetName) addTarget(targetName);
+    if (applyRepair) {
+      const next = sanitizeMojibakeString(obj[key], { isSynopsis: isSyn, allowUrlOnly: true });
+      if (next !== obj[key]) {
+        obj[key] = next;
+        cleared = true;
+      }
+      if (isSyn && !next) needSynopsisRepair = true;
+    }
+  };
+
+  checkStr(sc, 'trailer', 'あらすじ', { isSynopsis: true });
+  checkStr(sc, 'synopsis', 'あらすじ', { isSynopsis: true });
+  checkStr(sc, 'notes', '備考');
+
+  const scanBlocks = (arr, targetName) => {
+    if (!Array.isArray(arr)) return;
+    arr.forEach(b => {
+      if (!b || typeof b !== 'object') return;
+      const lbl = String(b.label || b.keyName || b.id || '');
+      const isSyn = b.id === 'intro' || /あらすじ|概要|トレーラー|イントロ|synopsis|trailer|intro/i.test(lbl);
+      checkStr(b, 'label', targetName);
+      checkStr(b, 'keyName', targetName);
+      checkStr(b, 'val', targetName, { isSynopsis: isSyn });
+      checkStr(b, 'freeText', targetName, { isSynopsis: isSyn || b.type === 'summary_container' });
+      if (Array.isArray(b.items)) {
+        b.items.forEach(it => {
+          if (!it || typeof it !== 'object') return;
+          checkStr(it, 'keyName', targetName);
+          checkStr(it, 'val', targetName);
+        });
+      }
+      if (Array.isArray(b.subItems)) {
+        b.subItems.forEach(si => {
+          if (!si || typeof si !== 'object' || isSubSplit(si) || isSubImage(si)) return;
+          checkStr(si, 'title', targetName);
+          checkStr(si, 'val', targetName, { isSynopsis: isSyn });
+        });
+      }
+    });
+  };
+
+  scanBlocks(sc.publicBlocks, '公開ブロック');
+  if (Array.isArray(sc.secretHOs)) {
+    sc.secretHOs.forEach(h => {
+      if (!h || typeof h !== 'object') return;
+      checkStr(h, 'name', '秘匿HO');
+      checkStr(h, 'tagline', '秘匿HO');
+      scanBlocks(h.blocks, '秘匿HO');
+    });
+  }
+  scanBlocks(sc.fullBlockData, 'ブロックデータ');
+
+  if (Array.isArray(sc.customSpecs)) {
+    sc.customSpecs.forEach(cs => {
+      if (!cs || typeof cs !== 'object') return;
+      checkStr(cs, 'label', 'カスタム項目');
+      checkStr(cs, 'value', 'カスタム項目');
+    });
+  }
+
+  if (applyRepair) {
+    ['system', 'playerCount', 'playTime', 'reqSkills', 'recSkills', 'semiRecSkills', 'lostRate', 'aftereffect', 'author', 'autoReply'].forEach(fk => {
+      checkStr(sc, fk, '');
+    });
+  }
+
+  return { targets, cleared, needSynopsisRepair };
+}
+function detectScenarioMojibakeTargets(sc) {
+  return inspectAndRepairScenarioMojibake(sc, false).targets;
+}
+function clearScenarioMojibakeFields(sc) {
+  const r = inspectAndRepairScenarioMojibake(sc, true);
+  return { cleared: r.cleared, needSynopsisRepair: r.needSynopsisRepair, targets: r.targets };
+}
+if (typeof window !== 'undefined') {
+  window.isMojibakeText = isMojibakeText;
+  window.isNoteMojibake = isNoteMojibake;
+  window.isGarbageSynopsisText = isGarbageSynopsisText;
+  window.sanitizeMojibakeString = sanitizeMojibakeString;
+  window.inspectAndRepairScenarioMojibake = inspectAndRepairScenarioMojibake;
+  window.detectScenarioMojibakeTargets = detectScenarioMojibakeTargets;
+  window.clearScenarioMojibakeFields = clearScenarioMojibakeFields;
+}

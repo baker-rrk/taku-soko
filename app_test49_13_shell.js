@@ -4,7 +4,27 @@ let dbTagSel = new Set();   // サイドバーで選んだ絞り込みタグ
 let dbTimeSel = new Set();  // サイドバーで選んだプレイ時間区分
 const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿・編集', galleryTab: '🖼️ 共通ギャラリー', historyTab: '📜 投稿履歴（全体）' };
 (function () {
-  const st = switchTab; switchTab = function (tabId, evt) { if (tabId === 'ccfTab' && document.body && document.body.dataset.activeTab === 'ccfTab') return; st(tabId, evt); const pn = shEl('pageName'); if (pn) pn.textContent = PAGE_NAMES[tabId] || ''; if (tabId === 'galleryTab' || tabId === 'postTab') { try { if (typeof window.flushGalleryOnTabSwitch === 'function') window.flushGalleryOnTabSwitch(); else if (tabId === 'galleryTab' && typeof renderGalleryAll === 'function') renderGalleryAll(); } catch (er) { console.error(er); } } const m = shEl('mainArea'); if (m) m.scrollTop = 0; };   // 切り替えたら、ページ名を更新して先頭へ（同期ディスク保存は行わない）
+  const st = switchTab; switchTab = function (tabId, evt) {
+    const prevTab = document.body ? document.body.dataset.activeTab : '';
+    if (tabId === 'ccfTab' && prevTab === 'ccfTab') return;
+    st(tabId, evt);
+    const pn = shEl('pageName'); if (pn) pn.textContent = PAGE_NAMES[tabId] || '';
+    if (tabId === 'galleryTab' || tabId === 'postTab') {
+      try {
+        if (typeof window.flushGalleryOnTabSwitch === 'function') window.flushGalleryOnTabSwitch();
+        else if (tabId === 'galleryTab' && typeof renderGalleryAll === 'function') renderGalleryAll();
+      } catch (er) { console.error(er); }
+    }
+    if (prevTab !== tabId) {
+      const m = shEl('mainArea'); if (m) m.scrollTop = 0;
+    }
+    if (tabId === 'databaseTab' && typeof window.__refreshDbVirtualGrid === 'function') {
+      requestAnimationFrame(() => window.__refreshDbVirtualGrid());
+    }
+    if (tabId === 'postTab' && typeof window.flushActivePostPreview === 'function') {
+      window.flushActivePostPreview();
+    }
+  };   // 切り替えたら、ページ名を更新して先頭へ（同一タブならスクロール維持・同期ディスク保存は行わない）
 
   setSettingsTab = window.setSettingsTab = function (tab) {
     const m = document.getElementById('settingsModal'); if (!m) return;
@@ -33,7 +53,10 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const z = clampThumbNum(sc && sc.thumbZoom !== undefined ? sc.thumbZoom : ts.zoom, 25, 250, 100);
     const fit = ((sc && sc.thumbFit === 'contain') || ts.fit === 'contain') ? 'contain' : 'cover';
     const useContain = fit === 'contain' || z < 100;
-    return `object-fit:${useContain ? 'contain' : 'cover'}; object-position:${x}% ${y}%; transform:scale(${(z / 100).toFixed(2)}); transform-origin:${x}% ${y}%;`;
+    if (useContain) {
+      return `object-fit:contain; object-position:50% 50%; transform:translate(${((x - 50) * 0.8).toFixed(1)}%, ${((y - 50) * 0.8).toFixed(1)}%) scale(${(z / 100).toFixed(2)}); transform-origin:50% 50%;`;
+    }
+    return `object-fit:cover; object-position:${x}% ${y}%; transform:scale(${(z / 100).toFixed(2)}); transform-origin:${x}% ${y}%;`;
   }
   function getScenarioThumbSlots(sc) {
     if (!sc) return [];
@@ -68,8 +91,8 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   window.applyScenarioThumbSlots = applyScenarioThumbSlots;
   window.cardThumbStyleStr = cardThumbStyle;
 
-  const DB_CHUNK_SIZE = window.DB_CHUNK_SIZE || 60;
-  let dbPageState = null, dbMoreObs = null;
+  let cardVirtualGrid = null, tableVirtualGrid = null;
+  let prevFilterSortSig = '', prevDbViewMode = '';
   const selectedScenarioIds = new Set();
   let lastSelectedId = null, lastFilteredIds = [], lastSelShift = false;
 
@@ -208,12 +231,30 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const preloadHtml = subHoverList.length ? `<div class="thumb-preload">${subHoverList.map((u, i) => `<img ${imgAttr(u)} data-hframe="${i + 1}" decoding="async" alt="">`).join('')}</div>` : '';
     const hoverIndHtml = frameCount > 1 ? `<span class="thumb-hover-ind">🖼️ 1/${frameCount}</span>` : '';
     const spoilerHtml = (mainThumb && sc.spoilerBlur) ? '<span class="thumb-spoiler-badge">🙈 ネタバレ防止</span>' : '';
-    const coverImgAttr = u => (typeof imgThumbAttr === 'function' ? imgThumbAttr(u) : imgAttr(u));
     const ts0 = (sc && sc.thumbSettings) || {};
     const z0 = clampThumbNum(sc && sc.thumbZoom !== undefined ? sc.thumbZoom : ts0.zoom, 25, 250, 100);
+    const isMainRef = !!(mainThumb && (mainThumb.startsWith('blob:') || mainThumb.startsWith('@img:')));
+    const mainHash = mainThumb.startsWith('@img:')
+      ? mainThumb.slice(5)
+      : (mainThumb.startsWith('blob:') && typeof imgUrlToHash !== 'undefined' ? (imgUrlToHash.get(mainThumb) || '') : '');
+    const hasFullInMem = !!(mainThumb && (
+      mainThumb.startsWith('blob:') ||
+      (mainHash && ((typeof hashToUrl !== 'undefined' && hashToUrl.has(mainHash)) || (typeof window.getLocalImageBlobUrl === 'function' && window.getLocalImageBlobUrl(mainHash))))
+    ));
+    const thumbQVer = typeof window.getThumbQualityVer === 'function' ? window.getThumbQualityVer() : 0;
+    const isElectronEnv = typeof IS_ELECTRON !== 'undefined' && !!IS_ELECTRON;
+    const preferFullImg = isMainRef && (
+      z0 > 125 ||
+      (hasFullInMem && (thumbQVer < 2 || isElectronEnv))
+    );
+    const coverImgAttr = u => {
+      if (preferFullImg && typeof imgAttr === 'function') return imgAttr(u);
+      return typeof imgThumbAttr === 'function' ? imgThumbAttr(u) : imgAttr(u);
+    };
+    const blurBgAttr = u => (typeof imgThumbAttr === 'function' ? imgThumbAttr(u) : coverImgAttr(u));
     const useBlurBg = !!mainThumb && (sc.thumbFit === 'contain' || ts0.fit === 'contain' || z0 < 100);
     const thumbHtml = mainThumb
-      ? `${useBlurBg ? `<img ${coverImgAttr(mainThumb)} class="thumb-blur-bg" loading="lazy" decoding="async" alt="" aria-hidden="true">` : ''}<img ${coverImgAttr(mainThumb)} class="scenario-card-thumb${sc.spoilerBlur ? ' is-spoiler-blurred' : ''}" style="${cardThumbStyle(sc)}" loading="lazy" decoding="async" alt="">`
+      ? `${useBlurBg ? `<img ${blurBgAttr(mainThumb)} class="thumb-blur-bg" loading="lazy" decoding="async" alt="" aria-hidden="true">` : ''}<img ${coverImgAttr(mainThumb)} class="scenario-card-thumb${sc.spoilerBlur ? ' is-spoiler-blurred' : ''}" style="${cardThumbStyle(sc)}" loading="lazy" decoding="async" alt="">`
       : '<div class="scenario-card-thumb-placeholder">📁</div>';
     const links = collectScenarioLinks(sc).slice(0, 3);
     const linksHtml = links.length ? `<div class="sc-links-row">${links.map(lk => `<a href="${escapeHTML(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn">${escapeHTML(lk.icon)} ${escapeHTML(lk.label)}</a>`).join('')}</div>` : '';
@@ -225,7 +266,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const cacheIconHtml = renderCacheIconHtml(csInfo);
     const isPinned = csInfo.status === 'pinned';
     const selHtml = `<label class="db-sel-label" title="複数選択（Shift+クリックで範囲選択）"><input type="checkbox" class="db-sel-chk" data-sel-id="${sid}"${isSel ? ' checked' : ''} aria-label="${escapeHTML(sc.title || 'シナリオ')}を選択"></label>`;
-    return `<div class="scenario-db-card${isSel ? ' is-selected' : ''}" draggable="true" data-sid="${sid}">
+    return `<div class="scenario-db-card${isSel ? ' is-selected' : ''}" draggable="true" data-sid="${sid}" data-scenario-id="${sid}">
       <div class="scenario-card-thumb-wrap">${selHtml}${cacheIconHtml}${thumbHtml}${spoilerHtml}${hoverIndHtml}${preloadHtml}</div>
       <div class="scenario-card-body"><div>
         <div class="scenario-card-tags">${psBadge}${sysLine ? `<span class="scenario-badge system">${escapeHTML(sysLine)}</span>` : ''}${pplCard ? `<span class="scenario-badge"${pplLine ? ` title="${escapeHTML(pplLine)}"` : ''}>${escapeHTML(pplCard)}</span>` : ''}${timeCard ? `<span class="scenario-badge time"${timeLine ? ` title="${escapeHTML(timeLine)}"` : ''}>🕒 ${escapeHTML(timeCard)}</span>` : ''}</div>
@@ -263,7 +304,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const sid = escapeHTML(sc.id);
     const isSel = selectedScenarioIds.has(String(sc.id));
     const coverImgAttr = u => (typeof imgThumbAttr === 'function' ? imgThumbAttr(u) : imgAttr(u));
-    return `<tr data-sid="${sid}" class="${isSel ? 'is-selected' : ''}">
+    return `<tr data-sid="${sid}" data-scenario-id="${sid}" class="${isSel ? 'is-selected' : ''}">
       <td class="db-sel-td"><label class="db-sel-label-tbl" title="複数選択（Shift+クリックで範囲選択）"><input type="checkbox" class="db-sel-chk" data-sel-id="${sid}"${isSel ? ' checked' : ''} aria-label="${escapeHTML(sc.title || 'シナリオ')}を選択"></label></td>
       <td>${(() => { const m0 = getScenarioThumbSlots(sc)[0] || ''; return m0 ? `<img ${coverImgAttr(m0)} class="db-thumb" loading="lazy" decoding="async">` : '<div class="db-thumb-placeholder">📁</div>'; })()}</td>
       <td class="db-title"><span class="fav-star${sc.favorite ? ' on' : ''}" data-act="fav" data-id="${sid}" role="button" tabindex="0" aria-pressed="${!!sc.favorite}" title="${sc.favorite ? 'お気に入りを解除' : 'お気に入りに追加'}">${sc.favorite ? '★' : '☆'}</span>${cacheIconHtml}${psBadge}${escapeHTML(sc.title)}${authorRowHtml}${safeUrl(sc.shopUrl) ? `<br><a href="${escapeHTML(safeUrl(sc.shopUrl))}" target="_blank" rel="noopener noreferrer" style="font-size:0.75rem; color:var(--dc-accent); font-weight:normal;">🔗 ショップ</a>` : ''}</td>
@@ -273,52 +314,75 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       <td><div class="db-actions"><button type="button" class="btn-sort db-cloud-pin-btn${isPinned ? ' on' : ''}" data-offline-pin="${sid}" title="${isPinned ? '📌 常時保持中' : '📌 この端末に常時保持'}">📌</button><button class="btn-sort" data-act="load" data-id="${sid}" title="詳細を開かず、すぐ「Discord投稿・編集」画面で開く">📝 編集</button><button class="btn-sort" data-act="status" data-id="${sid}">📌 状態</button><button class="btn-sort btn-danger" data-act="del" data-id="${sid}">🗑️ 削除</button></div></td></tr>`;
   }
 
-  function updateDbMoreUi() {
-    const mw = shEl('dbMoreWrap');
-    if (dbMoreObs) { try { dbMoreObs.disconnect(); } catch (_) { } dbMoreObs = null; }
-    if (!mw) return;
-    mw.innerHTML = '';
-    if (!dbPageState || dbPageState.offset >= dbPageState.list.length) {
-      dbPageState = null;
-      return;
-    }
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'btn btn-secondary';
-    b.textContent = `さらに表示（${dbPageState.offset} / ${dbPageState.list.length}件）`;
-    b.onclick = appendMoreDB;
-    mw.appendChild(b);
-    if (typeof IntersectionObserver === 'function') {
-      dbMoreObs = new IntersectionObserver(entries => {
-        if (entries.some(en => en.isIntersecting)) appendMoreDB();
-      }, { root: null, rootMargin: '240px' });
-      dbMoreObs.observe(mw);
-    }
+  function stopHoverSafe() {
+    if (typeof window.__stopDbHoverShow === 'function') window.__stopDbHoverShow();
   }
 
-  function appendMoreDB() {
-    if (!dbPageState || dbPageState.offset >= dbPageState.list.length) return;
-    const chunk = dbPageState.list.slice(dbPageState.offset, dbPageState.offset + DB_CHUNK_SIZE);
-    if (!chunk.length) return;
-    if (dbPageState.mode === 'card') {
-      const container = shEl('dbCardContainer');
-      if (container) container.insertAdjacentHTML('beforeend', chunk.map(x => renderScenarioCardHtml(x.sc)).join(''));
-    } else {
-      const tbody = shEl('dbTableBody');
-      if (tbody) tbody.insertAdjacentHTML('beforeend', chunk.map(x => renderScenarioRowHtml(x.sc)).join(''));
+  function ensureCardVirtualGrid(container) {
+    if (cardVirtualGrid && cardVirtualGrid.host === container) return cardVirtualGrid;
+    if (cardVirtualGrid) { try { cardVirtualGrid.destroy(); } catch (_) {} cardVirtualGrid = null; }
+    if (!container || typeof window.TakuVirtualGrid !== 'function') return null;
+    cardVirtualGrid = new window.TakuVirtualGrid({
+      scrollContainer: shEl('mainArea') || window,
+      host: container,
+      items: [],
+      mode: 'grid',
+      minColWidth: 280,
+      rowHeight: 424,
+      gap: 16,
+      overscanRows: 2,
+      fixedRowHeight: true,
+      renderItem: entry => renderScenarioCardHtml(entry.sc),
+      onBeforeRangeChange: stopHoverSafe,
+      cleanup: stopHoverSafe
+    });
+    return cardVirtualGrid;
+  }
+
+  function ensureTableVirtualGrid(tbody) {
+    if (tableVirtualGrid && tableVirtualGrid.host === tbody) return tableVirtualGrid;
+    if (tableVirtualGrid) { try { tableVirtualGrid.destroy(); } catch (_) {} tableVirtualGrid = null; }
+    if (!tbody || typeof window.TakuVirtualGrid !== 'function') return null;
+    tableVirtualGrid = new window.TakuVirtualGrid({
+      scrollContainer: shEl('mainArea') || window,
+      host: tbody,
+      items: [],
+      mode: 'table',
+      rowHeight: 74,
+      gap: 0,
+      overscanRows: 3,
+      colSpan: 8,
+      renderItem: entry => renderScenarioRowHtml(entry.sc)
+    });
+    return tableVirtualGrid;
+  }
+
+  window.__refreshDbVirtualGrid = function () {
+    if (dbViewMode === 'card') {
+      if (cardVirtualGrid) cardVirtualGrid.refresh(true);
+    } else if (tableVirtualGrid) {
+      tableVirtualGrid.refresh(true);
     }
-    dbPageState.offset += chunk.length;
-    dbLimit = dbPageState.offset;
-    updateDbMoreUi();
+  };
+
+  window.resetDBViewCache = function () {
+    dbSig = '';
+    if (typeof window.bumpSidebarTagVersion === 'function') window.bumpSidebarTagVersion();
+  };
+
+  function updateScenarioSummaryCounters() {
+    const total = appState.scenarios.length;
+    let posted = 0;
+    for (let i = 0; i < total; i++) {
+      const s = appState.scenarios[i];
+      if (s && s.postedChannels && s.postedChannels.length > 0) posted++;
+    }
+    if (shEl('totalScenarioCount')) shEl('totalScenarioCount').innerText = total;
+    if (shEl('postedScenarioCount')) shEl('postedScenarioCount').innerText = posted;
+    if (shEl('unpostedScenarioCount')) shEl('unpostedScenarioCount').innerText = total - posted;
   }
 
   function renderEnhancedDBView(force) {
-    if (force === true) {
-      dbSig = '';
-      dbLimit = DB_CHUNK_SIZE;
-      dbPageState = null;
-      if (dbMoreObs) { try { dbMoreObs.disconnect(); } catch (_) { } dbMoreObs = null; }
-    }
     const filterEl = shEl('dbFilterStatus'), playEl = shEl('dbFilterPlayStatus'), sortEl = shEl('dbSortOrder');
     const filter = filterEl ? filterEl.value : 'all';
     const playFilter = playEl ? playEl.value : 'all';
@@ -356,77 +420,58 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     else if (sortOrder === 'title') filtered.sort((a, b) => (a.sc.title || '').localeCompare(b.sc.title || '', 'ja'));
     else filtered.sort((a, b) => b.index - a.index);
 
-    if ((shEl('dbFavFirst') || { checked: true }).checked) filtered.sort((a, b) => (b.sc.favorite ? 1 : 0) - (a.sc.favorite ? 1 : 0));
-    const _sig = [filter, playFilter, sortOrder, chf, terms.join(' '), [...dbTagSel].join(','), [...dbTimeSel].join(',')].join('|');
-    const isSameSig = (_sig === dbSig && force !== true);
-    if (_sig !== dbSig) { dbSig = _sig; dbLimit = DB_CHUNK_SIZE; }
-    const initLimit = Math.min(Math.max(DB_CHUNK_SIZE, dbLimit), filtered.length);
-    const shown = filtered.slice(0, initLimit);
+    const favFirst = !!(shEl('dbFavFirst') || { checked: true }).checked;
+    if (favFirst) filtered.sort((a, b) => (b.sc.favorite ? 1 : 0) - (a.sc.favorite ? 1 : 0));
 
-    const total = appState.scenarios.length;
-    let posted = 0;
-    for (let i = 0; i < total; i++) {
-      const s = appState.scenarios[i];
-      if (s && s.postedChannels && s.postedChannels.length > 0) posted++;
-    }
-    if (shEl('totalScenarioCount')) shEl('totalScenarioCount').innerText = total;
-    if (shEl('postedScenarioCount')) shEl('postedScenarioCount').innerText = posted;
-    if (shEl('unpostedScenarioCount')) shEl('unpostedScenarioCount').innerText = total - posted;
+    const _sig = [filter, playFilter, sortOrder, favFirst ? '1' : '0', chf, terms.join(' '), [...dbTagSel].sort().join(','), [...dbTimeSel].sort().join(',')].join('|');
+    const filterOrSortChanged = (prevFilterSortSig !== '' && _sig !== prevFilterSortSig);
+    const viewModeChanged = (prevDbViewMode !== '' && prevDbViewMode !== dbViewMode);
+    prevFilterSortSig = _sig;
+    prevDbViewMode = dbViewMode;
+    dbSig = _sig;
 
+    updateScenarioSummaryCounters();
     lastFilteredIds = filtered.map(x => String(x.sc.id));
-    const mainArea = isSameSig ? shEl('mainArea') : null;
-    const activeContainer = dbViewMode === 'card' ? shEl('dbCardContainer') : shEl('dbTableBody');
-    let savedScrollTop = 0, anchorSid = '', anchorTop = 0;
-    if (isSameSig && mainArea && activeContainer) {
-      savedScrollTop = mainArea.scrollTop;
-      const mainTop = mainArea.getBoundingClientRect().top;
-      const sel = dbViewMode === 'card' ? '.scenario-db-card[data-sid]' : 'tr[data-sid]';
-      let bestDist = Infinity;
-      activeContainer.querySelectorAll(sel).forEach(el => {
-        const r = el.getBoundingClientRect();
-        if (r.bottom <= mainTop) return;
-        const d = Math.abs(r.top - mainTop);
-        if (d < bestDist) {
-          bestDist = d;
-          anchorSid = el.dataset.sid || '';
-          anchorTop = r.top;
-        }
-      });
-    }
+
+    const mw = shEl('dbMoreWrap');
+    if (mw) { mw.innerHTML = ''; mw.style.display = 'none'; }
+
+    const shouldResetScroll = filterOrSortChanged || viewModeChanged;
     if (dbViewMode === 'card') {
       if (shEl('dbTableContainer')) shEl('dbTableContainer').style.display = 'none';
+      if (tableVirtualGrid) tableVirtualGrid.setItems([], { resetScroll: false });
       const container = shEl('dbCardContainer');
       if (!container) { updateBulkActionBar(); return; }
-      container.style.display = 'grid';
-      container.innerHTML = shown.map(x => renderScenarioCardHtml(x.sc)).join('');
+      container.style.display = 'block';
+      const vg = ensureCardVirtualGrid(container);
+      if (vg) {
+        vg.setItems(filtered, { resetScroll: shouldResetScroll });
+      } else {
+        container.style.display = 'grid';
+        container.innerHTML = filtered.map(x => renderScenarioCardHtml(x.sc)).join('');
+      }
     } else {
+      stopHoverSafe();
       if (shEl('dbCardContainer')) shEl('dbCardContainer').style.display = 'none';
+      if (cardVirtualGrid) cardVirtualGrid.setItems([], { resetScroll: false });
       const tc = shEl('dbTableContainer'), tbody = shEl('dbTableBody');
       if (!tc || !tbody) { updateBulkActionBar(); return; }
       tc.style.display = 'block';
-      tbody.innerHTML = shown.map(x => renderScenarioRowHtml(x.sc)).join('');
-    }
-    if (isSameSig && mainArea && activeContainer) {
-      mainArea.scrollTop = savedScrollTop;
-      if (anchorSid) {
-        const sidEsc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(anchorSid) : anchorSid.replace(/"/g, '\\"');
-        const newEl = activeContainer.querySelector(`[data-sid="${sidEsc}"]`);
-        if (newEl) {
-          const diff = newEl.getBoundingClientRect().top - anchorTop;
-          if (Math.abs(diff) > 1) mainArea.scrollTop += diff;
-        }
+      const vg = ensureTableVirtualGrid(tbody);
+      if (vg) {
+        vg.setItems(filtered, { resetScroll: shouldResetScroll });
+      } else {
+        tbody.innerHTML = filtered.map(x => renderScenarioRowHtml(x.sc)).join('');
       }
     }
-    dbPageState = filtered.length > shown.length ? { list: filtered, offset: shown.length, mode: dbViewMode } : null;
-    updateDbMoreUi();
     updateBulkActionBar();
-    renderSidebarTags();
+    renderSidebarTags({ reuseAgg: true });
     if (typeof window.updateScnWatchButtonTitle === 'function') window.updateScnWatchButtonTitle();
   }
   renderDBView = renderEnhancedDBView;
 
   /**
-   * フィルタ・並び順に影響しない変更時に対象シナリオ1件のDOMだけを差分更新する
+   * フィルタ・並び順に影響しない変更時に対象シナリオ1件のDOMだけを差分更新する（スクロール位置は完全維持）
    */
   window.patchScenarioDBCard = function (scId, opts) {
     const sc = (appState.scenarios || []).find(s => s && String(s.id) === String(scId));
@@ -440,6 +485,8 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const hasTag = typeof dbTagSel !== 'undefined' && dbTagSel.size > 0;
     const hasTime = typeof dbTimeSel !== 'undefined' && dbTimeSel.size > 0;
     const field = opts && opts.field ? opts.field : '';
+    const tagRelevant = !field || field === 'tags' || field === 'playTime' || field === 'system' || field === 'playerCount';
+    if (tagRelevant && typeof window.bumpSidebarTagVersion === 'function') window.bumpSidebarTagVersion();
     const sortAffected = (sortOrder === 'title' && (!field || field === 'title'))
       || (sortOrder === 'unposted_first' && field === 'status');
     if (String(searchVal).trim() || chf || filter !== 'all' || playFilter !== 'all' || hasTag || hasTime || sortAffected) {
@@ -447,6 +494,17 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       return false;
     }
     const sidStr = String(sc.id);
+    const activeGrid = dbViewMode === 'card' ? cardVirtualGrid : tableVirtualGrid;
+    if (activeGrid) {
+      const idx = activeGrid.items.findIndex(x => x && x.sc && String(x.sc.id) === sidStr);
+      if (idx >= 0) {
+        activeGrid.items[idx] = { sc, index: activeGrid.items[idx].index };
+        activeGrid.patchItem(idx);
+        if (field === 'status' || !field) updateScenarioSummaryCounters();
+        if (tagRelevant && typeof renderSidebarTags === 'function') renderSidebarTags({ reuseAgg: true });
+        return true;
+      }
+    }
     const sidEsc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(sidStr) : sidStr.replace(/"/g, '\\"');
     const selector = dbViewMode === 'card'
       ? `#dbCardContainer .scenario-db-card[data-sid="${sidEsc}"]`
@@ -454,7 +512,8 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const targetEl = document.querySelector(selector);
     if (!targetEl) { renderEnhancedDBView(); return false; }
     targetEl.outerHTML = dbViewMode === 'card' ? renderScenarioCardHtml(sc) : renderScenarioRowHtml(sc);
-    if (typeof renderSidebarTags === 'function') renderSidebarTags();
+    if (field === 'status' || !field) updateScenarioSummaryCounters();
+    if (tagRelevant && typeof renderSidebarTags === 'function') renderSidebarTags({ reuseAgg: true });
     return true;
   };
 })();
@@ -463,18 +522,21 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
 (function () {
   let hoverCard = null, hoverTimer = null, hoverIdx = 0;
   function stopHoverShow() {
-    clearInterval(hoverTimer); hoverTimer = null;
-    if (!hoverCard) return;
-    const thumb = hoverCard.querySelector('.scenario-card-thumb');
-    const ind = hoverCard.querySelector('.thumb-hover-ind');
-    if (thumb && thumb.dataset.origSrc !== undefined) {
-      thumb.src = thumb.dataset.origSrc;
-      if (thumb.dataset.origStyle !== undefined) thumb.setAttribute('style', thumb.dataset.origStyle);
-      delete thumb.dataset.origSrc; delete thumb.dataset.origStyle;
+    if (hoverTimer !== null) { clearInterval(hoverTimer); hoverTimer = null; }
+    if (!hoverCard) { hoverIdx = 0; return; }
+    if (hoverCard.isConnected) {
+      const thumb = hoverCard.querySelector('.scenario-card-thumb');
+      const ind = hoverCard.querySelector('.thumb-hover-ind');
+      if (thumb && thumb.dataset.origSrc !== undefined) {
+        thumb.src = thumb.dataset.origSrc;
+        if (thumb.dataset.origStyle !== undefined) thumb.setAttribute('style', thumb.dataset.origStyle);
+        delete thumb.dataset.origSrc; delete thumb.dataset.origStyle;
+      }
+      if (ind && ind.dataset.total) ind.textContent = `🖼️ 1/${ind.dataset.total}`;
     }
-    if (ind && ind.dataset.total) ind.textContent = `🖼️ 1/${ind.dataset.total}`;
     hoverCard = null; hoverIdx = 0;
   }
+  window.__stopDbHoverShow = stopHoverShow;
   document.addEventListener('mouseover', e => {
     const card = e.target.closest && e.target.closest('#dbCardContainer .scenario-db-card');
     if (!card) { if (hoverCard) stopHoverShow(); return; }
@@ -566,6 +628,29 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     if (Array.isArray(src.secretHOs) && src.secretHOs.length) {
       dst.secretHOs = [...(dst.secretHOs || []), ...src.secretHOs];
     }
+    if ((!Array.isArray(dst.fullBlockData) || !dst.fullBlockData.length) && Array.isArray(src.fullBlockData) && src.fullBlockData.length) {
+      dst.fullBlockData = JSON.parse(JSON.stringify(src.fullBlockData));
+    }
+    if ((!Array.isArray(dst.publicBlocks) || !dst.publicBlocks.length) && Array.isArray(src.publicBlocks) && src.publicBlocks.length) {
+      dst.publicBlocks = JSON.parse(JSON.stringify(src.publicBlocks));
+    }
+    if (Array.isArray(src.docTexts) && src.docTexts.length) {
+      const curDt = Array.isArray(dst.docTexts) ? dst.docTexts : [];
+      const seenDt = new Set(curDt.map(d => d && String(d.id || d.path || d.rel || d.name || '')).filter(Boolean));
+      src.docTexts.forEach(d => {
+        if (!d || typeof d !== 'object') return;
+        const k = String(d.id || d.path || d.rel || d.name || '');
+        if (k && seenDt.has(k)) return;
+        if (k) seenDt.add(k);
+        curDt.push(d);
+      });
+      dst.docTexts = curDt;
+    }
+    ['localFiles', 'audioAssets', 'bookmarks'].forEach(k => {
+      if ((!Array.isArray(dst[k]) || !dst[k].length) && Array.isArray(src[k]) && src[k].length) {
+        dst[k] = src[k];
+      }
+    });
     if (window.CCF && CCF.getRoomContainer && CCF.saveRoomContainer) {
       try {
         const scRooms = CCF.getRoomContainer(String(src.id)).rooms || [];
@@ -584,6 +669,10 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     }
     applyFlatToBlocks(dst);
     syncDerivedTagsFromFields(dst);
+    if (typeof window.computeScenarioUsedAssetIds === 'function') {
+      dst.usedAssetIds = window.computeScenarioUsedAssetIds(dst);
+    }
+    if (dst.id && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(dst.id);
   }
 
   function scenarioRichnessScore(sc) {
@@ -624,6 +713,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     appState.scenarios = (appState.scenarios || []).filter(sc => {
       if (sc && idSet.has(String(sc.id))) {
         (appState.deletedScenarios = appState.deletedScenarios || {})[sc.id] = nowTs();
+        if (typeof window.markScenarioDeleted === 'function') window.markScenarioDeleted(sc.id);
         removed++;
         return false;
       }
@@ -634,16 +724,28 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   }
 
   function refreshAfterScenarioMutation(opts) {
-    dbSig = ''; dbLimit = DB_CHUNK_SIZE; dbPageState = null;
+    dbSig = '';
+    if (typeof window.bumpSidebarTagVersion === 'function') window.bumpSidebarTagVersion();
     if (window.CCF && CCF.assets && typeof CCF.assets.invalidateUnified === 'function') CCF.assets.invalidateUnified(null, true);
     if (opts && opts.skipDetailEdited && typeof window.primeScenarioSigs === 'function') window.primeScenarioSigs();
     saveState(false, (opts && opts.skipDetailEdited) ? { skipDetailEdited: true } : undefined);
     populateScenarioDBSelect();
     renderDBView(true);
-    if (typeof renderSidebarTags === 'function') renderSidebarTags();
+    if (typeof renderSidebarTags === 'function') renderSidebarTags({ reuseAgg: true });
     if (typeof renderGalleryAll === 'function') renderGalleryAll();
     if (typeof cleanupUnusedImages === 'function') cleanupUnusedImages();
     if (window.CCF && CCF.S && CCF.S.ready) { try { CCF.buildProjectSelect(); if (CCF.library) CCF.library.render(); } catch (_) { } }
+  }
+
+  async function runHistoryAndSaveBatch(label, scenarioIds, fn, saveOpts) {
+    const execSave = () => (typeof window.runInSaveBatch === 'function') ? window.runInSaveBatch(fn, saveOpts) : fn();
+    if (window.AppHistory && typeof window.AppHistory.runTransaction === 'function') {
+      return await window.AppHistory.runTransaction(label, execSave, scenarioIds ? { scenarioIds } : undefined);
+    }
+    if (window.AppHistory && typeof window.AppHistory.checkpoint === 'function') {
+      window.AppHistory.checkpoint(label, scenarioIds ? { scenarioIds } : undefined);
+    }
+    return await execSave();
   }
 
   async function mergeScenariosWithConfirm(srcId, dstId) {
@@ -655,10 +757,16 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       { title: '🔗 シナリオを統合', okText: '統合する', danger: true }
     );
     if (!ok) return;
-    if (window.AppHistory) AppHistory.checkpoint('シナリオ統合');
-    mergeIntoScenario(src, dst);
-    removeScenariosById(new Set([String(src.id)]));
-    refreshAfterScenarioMutation();
+    if (typeof window.ensureScenarioHydrated === 'function') {
+      await window.ensureScenarioHydrated(src.id);
+      await window.ensureScenarioHydrated(dst.id);
+    }
+    await runHistoryAndSaveBatch('シナリオ統合', [src.id, dst.id], async () => {
+      mergeIntoScenario(src, dst);
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(dst.id);
+      removeScenariosById(new Set([String(src.id)]));
+      refreshAfterScenarioMutation();
+    });
     toast(`✅ 「${src.title}」を「${dst.title}」に統合しました`);
   }
 
@@ -673,11 +781,18 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       { title: '🔗 選択シナリオを一括統合', okText: `${targets.length}件を1つに統合`, danger: true }
     );
     if (!ok) return;
-    if (window.AppHistory) AppHistory.checkpoint('選択シナリオを一括統合');
-    srcs.forEach(s => mergeIntoScenario(s, dst));
-    removeScenariosById(new Set(srcs.map(s => String(s.id))));
-    if (window.__dbSelectionApi) window.__dbSelectionApi.clearSelection();
-    refreshAfterScenarioMutation();
+    if (typeof window.ensureScenariosHydratedBatch === 'function') {
+      await window.ensureScenariosHydratedBatch(targets.map(t => t.id), { chunkSize: 20 });
+    } else if (typeof window.ensureScenarioHydrated === 'function') {
+      for (const t of targets) await window.ensureScenarioHydrated(t.id);
+    }
+    await runHistoryAndSaveBatch('選択シナリオを一括統合', targets.map(t => t.id), async () => {
+      srcs.forEach(s => mergeIntoScenario(s, dst));
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(dst.id);
+      removeScenariosById(new Set(srcs.map(s => String(s.id))));
+      if (window.__dbSelectionApi) window.__dbSelectionApi.clearSelection();
+      refreshAfterScenarioMutation();
+    });
     toast(`✅ ${targets.length}件を「${dst.title}」に統合しました`);
   }
 
@@ -689,10 +804,17 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       { title: '🗑️ 選択シナリオを一括削除', okText: `${ids.length}件を削除`, danger: true }
     );
     if (!ok) return;
-    if (window.AppHistory) AppHistory.checkpoint('選択シナリオを一括削除');
-    const removed = removeScenariosById(new Set(ids));
-    if (window.__dbSelectionApi) window.__dbSelectionApi.clearSelection();
-    refreshAfterScenarioMutation();
+    if (typeof window.ensureScenariosHydratedBatch === 'function') {
+      await window.ensureScenariosHydratedBatch(ids, { chunkSize: 20 });
+    } else if (typeof window.ensureScenarioHydrated === 'function') {
+      for (const delId of ids) await window.ensureScenarioHydrated(delId);
+    }
+    let removed = 0;
+    await runHistoryAndSaveBatch('選択シナリオを一括削除', ids, async () => {
+      removed = removeScenariosById(new Set(ids));
+      if (window.__dbSelectionApi) window.__dbSelectionApi.clearSelection();
+      refreshAfterScenarioMutation();
+    });
     toast(`🗑️ ${removed}件のシナリオを削除しました（Ctrl+Z で元に戻せます）`);
   }
 
@@ -772,18 +894,18 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const mojibakeList = [];
     list.forEach(sc => {
       if (!sc || catDeleteIds.has(String(sc.id))) return;
+      if (typeof window.detectScenarioMojibakeTargets === 'function') {
+        const targets = window.detectScenarioMojibakeTargets(sc);
+        if (targets && targets.length) mojibakeList.push({ sc, targets });
+        return;
+      }
       const isMj = typeof window.isMojibakeText === 'function' ? window.isMojibakeText : null;
       const isGarbageSyn = typeof window.isGarbageSynopsisText === 'function' ? window.isGarbageSynopsisText : isMj;
       if (!isMj) return;
-      let hit = (isGarbageSyn && isGarbageSyn(sc.trailer)) || (typeof sc.synopsis === 'string' && isGarbageSyn && isGarbageSyn(sc.synopsis));
-      if (!hit && sc.notes && sc.notes.trim().length >= 15 && isMj(sc.notes, { allowUrlOnly: true })) hit = true;
-      if (!hit && Array.isArray(sc.fullBlockData)) {
-        hit = sc.fullBlockData.some(b => b && ((typeof b.val === 'string' && (isMj(b.val, { allowUrlOnly: true }) || (isGarbageSyn && (b.id === 'intro' || /あらすじ|概要|トレーラー|イントロ|synopsis|trailer|intro/i.test(String(b.label || b.keyName || ''))) && isGarbageSyn(b.val)))) || (typeof b.freeText === 'string' && isMj(b.freeText))));
-      }
-      if (!hit && Array.isArray(sc.publicBlocks)) {
-        hit = sc.publicBlocks.some(b => b && ((typeof b.val === 'string' && (isMj(b.val, { allowUrlOnly: true }) || (isGarbageSyn && (b.id === 'intro' || /あらすじ|概要|トレーラー|イントロ|synopsis|trailer|intro/i.test(String(b.label || b.keyName || ''))) && isGarbageSyn(b.val)))) || (typeof b.freeText === 'string' && isMj(b.freeText))));
-      }
-      if (hit) mojibakeList.push(sc);
+      const targets = [];
+      if ((isGarbageSyn && isGarbageSyn(sc.trailer)) || (typeof sc.synopsis === 'string' && isGarbageSyn && isGarbageSyn(sc.synopsis))) targets.push('あらすじ');
+      if (sc.notes && isMj(sc.notes, { allowUrlOnly: true })) targets.push('備考');
+      if (targets.length) mojibakeList.push({ sc, targets });
     });
     const recoverChildEntries = [];
     if (IS_ELECTRON && typeof fs !== 'undefined' && fs && dnd && typeof dnd.discoverScenarioEntries === 'function') {
@@ -1102,183 +1224,459 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         : ((typeof window.cleanupUnusedImages === 'function') ? await window.cleanupUnusedImages({ skipAutosave: true }) : 0);
     }
     if (typeof window.saveDiskAutosaveNow === 'function') {
-      await window.saveDiskAutosaveNow(true);
+      await window.saveDiskAutosaveNow(false);
     }
     return { deletedProjects, removedImages };
   }
 
+  function showScenarioCleanupDialog(diag, assetFixedCount) {
+    const { renameList = [], mergeGroups = [], deleteList = [], mojibakeList = [], recoverChildEntries = [], brokenAssetList = [] } = diag || {};
+    const esc = s => (typeof escapeHTML === 'function')
+      ? escapeHTML(String(s == null ? '' : s))
+      : String(s == null ? '' : s).replace(/[&<>'"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[m]);
+    const categories = [];
+    if (renameList.length) {
+      categories.push({
+        key: 'rename',
+        title: '① タイトル表記の自動整理（＋システム名補完）',
+        items: renameList.map(r => ({
+          data: r,
+          label: r.titleChanged
+            ? `${r.oldTitle} → ${r.newTitle}${r.sysToSet ? `（システム: ${r.sysToSet}）` : ''}`
+            : `${r.oldTitle}（システム補完: ${r.sysToSet}）`
+        }))
+      });
+    }
+    if (mergeGroups.length) {
+      const mergeDropCount = mergeGroups.reduce((sum, g) => sum + g.srcs.length, 0);
+      categories.push({
+        key: 'merge',
+        title: `② 重複・表記ゆれ・分割登録の自動統合（重複カード ${mergeDropCount}件）`,
+        items: mergeGroups.map(g => {
+          const m0 = g.targetTitle || ((window.CCFModel && CCFModel.cleanseTitle) ? (CCFModel.cleanseTitle(g.dst.title) || g.dst.title) : g.dst.title);
+          return {
+            data: g,
+            label: `${[g.dst.title, ...g.srcs.map(s => s.title)].join(' ＋ ')} → 「${m0}」`
+          };
+        })
+      });
+    }
+    if (deleteList.length) {
+      categories.push({
+        key: 'delete',
+        title: '③ 誤登録された分類名・サブフォルダカードの削除',
+        items: deleteList.map(s => ({ data: s, label: s.title || '(無題)' }))
+      });
+    }
+    if (recoverChildEntries.length) {
+      categories.push({
+        key: 'recover',
+        title: '③-2 分類フォルダ配下の実シナリオを再登録',
+        items: recoverChildEntries.map(ent => ({
+          data: ent,
+          label: (ent && ent.p) ? String(ent.p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '(不明)'
+        }))
+      });
+    }
+    if (mojibakeList.length) {
+      categories.push({
+        key: 'mojibake',
+        title: '④ 文字化けしたあらすじ・ブロックの自動修復',
+        items: mojibakeList.map(entry => {
+          const sc = (entry && entry.sc) ? entry.sc : entry;
+          const targetTxt = (entry && Array.isArray(entry.targets) && entry.targets.length) ? `（${entry.targets.join('・')}）` : '';
+          return { data: sc, label: `${(sc && sc.title) || '(無題)'}${targetTxt}` };
+        })
+      });
+    }
+    if (brokenAssetList.length) {
+      categories.push({
+        key: 'brokenAssets',
+        title: '⑤ リンク切れ素材パスのローカル自動修復',
+        items: brokenAssetList.map(entry => {
+          const sc = entry && entry.sc;
+          const fixN = (entry && Array.isArray(entry.repairs)) ? entry.repairs.length : 0;
+          const missN = (entry && entry.unresolvableCount) ? entry.unresolvableCount : 0;
+          return {
+            data: entry,
+            label: `${(sc && sc.title) || '(無題)'}（ローカル自動修復 ${fixN}件${missN ? `／未検出 ${missN}件` : ''}）`
+          };
+        })
+      });
+    }
+
+    return new Promise(resolve => {
+      const ov = document.createElement('div');
+      ov.className = 'app-dialog-overlay';
+      ov.setAttribute('role', 'dialog');
+      ov.setAttribute('aria-modal', 'true');
+
+      const box = document.createElement('div');
+      box.className = 'app-dialog cleanup-dialog';
+
+      const catsHtml = categories.map(cat => `
+        <div class="cleanup-cat" data-cat-wrap="${cat.key}">
+          <label class="cleanup-cat-head">
+            <input type="checkbox" class="cleanup-cat-chk" data-cat="${cat.key}" checked>
+            <span class="cleanup-cat-title">${esc(cat.title)}</span>
+            <span class="cleanup-cat-count" data-cat-count="${cat.key}">（${cat.items.length}/${cat.items.length}件）</span>
+          </label>
+          <div class="cleanup-cat-items">
+            ${cat.items.map((it, idx) => `
+              <label class="cleanup-item-row">
+                <input type="checkbox" class="cleanup-item-chk" data-cat="${cat.key}" data-idx="${idx}" checked>
+                <span class="cleanup-item-text">・${esc(it.label)}</span>
+              </label>`).join('')}
+          </div>
+        </div>`).join('');
+
+      const infoHtml = assetFixedCount > 0
+        ? `<div class="cleanup-info-note">⑥ シナリオ内の重複素材・NPC/文書混入の整理：${assetFixedCount}件（実行済み）</div>`
+        : '';
+
+      box.innerHTML = `
+        <div class="cleanup-head-row">
+          <div class="app-dialog-title" style="margin:0;">🧹 重複・誤抽出を整理</div>
+          <div class="cleanup-bulk-btns">
+            <button type="button" class="btn-sort" data-cl-all="1">すべて選択</button>
+            <button type="button" class="btn-sort" data-cl-all="0">すべて解除</button>
+          </div>
+        </div>
+        <div class="cleanup-lead">現在のシナリオ一覧を診断した結果、以下の整理対象が見つかりました。適用したい項目を選択してください：</div>
+        <div class="cleanup-diag-body">
+          ${catsHtml}
+          ${infoHtml}
+        </div>
+        <div class="cleanup-footnote">※ 実行後も Ctrl+Z で元の状態に戻せます。</div>
+        <div class="app-dialog-actions">
+          <button type="button" class="app-dialog-btn" data-cl-act="cancel">キャンセル</button>
+          <button type="button" class="app-dialog-btn primary" data-cl-act="ok">✨ 選択した整理・統合を実行する（0件）</button>
+        </div>`;
+
+      ov.appendChild(box);
+      document.body.appendChild(ov);
+
+      const okBtn = box.querySelector('[data-cl-act="ok"]');
+      const cancelBtn = box.querySelector('[data-cl-act="cancel"]');
+      const prevFocus = document.activeElement;
+
+      const syncCounts = () => {
+        let total = 0;
+        categories.forEach(cat => {
+          const itemChks = [...box.querySelectorAll(`.cleanup-item-chk[data-cat="${cat.key}"]`)];
+          const catChk = box.querySelector(`.cleanup-cat-chk[data-cat="${cat.key}"]`);
+          const countEl = box.querySelector(`[data-cat-count="${cat.key}"]`);
+          const onCount = itemChks.filter(c => c.checked).length;
+          total += onCount;
+          if (catChk) {
+            catChk.checked = onCount === itemChks.length && itemChks.length > 0;
+            catChk.indeterminate = onCount > 0 && onCount < itemChks.length;
+          }
+          if (countEl) countEl.textContent = `（${onCount}/${itemChks.length}件）`;
+        });
+        if (okBtn) {
+          okBtn.textContent = `✨ 選択した整理・統合を実行する（${total}件）`;
+          okBtn.disabled = total === 0;
+        }
+      };
+
+      box.addEventListener('change', e => {
+        const t = e.target;
+        if (!t || !t.matches) return;
+        if (t.matches('.cleanup-cat-chk')) {
+          const key = t.dataset.cat;
+          const checked = t.checked;
+          t.indeterminate = false;
+          box.querySelectorAll(`.cleanup-item-chk[data-cat="${key}"]`).forEach(c => { c.checked = checked; });
+          syncCounts();
+        } else if (t.matches('.cleanup-item-chk')) {
+          syncCounts();
+        }
+      });
+
+      box.addEventListener('click', e => {
+        const bulk = e.target.closest && e.target.closest('[data-cl-all]');
+        if (bulk) {
+          const on = bulk.dataset.clAll === '1';
+          box.querySelectorAll('.cleanup-cat-chk, .cleanup-item-chk').forEach(c => { c.checked = on; c.indeterminate = false; });
+          syncCounts();
+        }
+      });
+
+      const done = val => {
+        document.removeEventListener('keydown', onKey, true);
+        ov.remove();
+        if (prevFocus && prevFocus.focus) { try { prevFocus.focus(); } catch (_) { } }
+        resolve(val);
+      };
+      const onKey = e => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done(null); }
+      };
+
+      cancelBtn.onclick = () => done(null);
+      okBtn.onclick = () => {
+        const pick = key => {
+          const cat = categories.find(c => c.key === key);
+          if (!cat) return [];
+          return [...box.querySelectorAll(`.cleanup-item-chk[data-cat="${key}"]`)]
+            .filter(c => c.checked)
+            .map(c => cat.items[Number(c.dataset.idx)].data);
+        };
+        done({
+          rename: pick('rename'),
+          merge: pick('merge'),
+          del: pick('delete'),
+          recover: pick('recover'),
+          mojibake: pick('mojibake'),
+          brokenAssets: pick('brokenAssets')
+        });
+      };
+      ov.addEventListener('mousedown', e => { if (e.target === ov) done(null); });
+      document.addEventListener('keydown', onKey, true);
+
+      syncCounts();
+      if (okBtn && !okBtn.disabled) okBtn.focus();
+      else if (cancelBtn) cancelBtn.focus();
+    });
+  }
+
   async function runScenarioCleanup() {
-    const assetDiag = (window.CCF && CCF.assets && typeof CCF.assets.cleanupAllScenarioAssets === 'function')
-      ? CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true })
-      : { fixedScenarios: 0, removedDupRefs: 0, removedDupImgs: 0, movedDocs: 0 };
-    const diag = diagnoseScenariosCleanup();
-    const { renameList, mergeGroups, deleteList, mojibakeList = [], recoverChildEntries = [] } = diag;
-    const mergeDropCount = mergeGroups.reduce((sum, g) => sum + g.srcs.length, 0);
-    const assetFixedCount = (assetDiag.removedDupRefs || 0) + (assetDiag.removedDupImgs || 0) + (assetDiag.movedDocs || 0) + (assetDiag.removedOldAssets || 0);
-    if (!renameList.length && !mergeGroups.length && !deleteList.length && !mojibakeList.length && !recoverChildEntries.length) {
-      let thumbFixed = 0;
-      if (typeof window.repairScenarioTrailersAsync === 'function') {
-        thumbFixed = await window.repairScenarioTrailersAsync(appState.scenarios || [], { skipSave: true });
+    const allIds = (appState.scenarios || []).filter(s => s && s.id != null).map(s => String(s.id));
+    const newlyHydratedIds = (typeof window.ensureScenariosHydratedBatch === 'function')
+      ? await window.ensureScenariosHydratedBatch(allIds, { chunkSize: 20 })
+      : [];
+    let releasedInFlow = false;
+    try {
+      const assetDiag = (window.CCF && CCF.assets && typeof CCF.assets.cleanupAllScenarioAssets === 'function')
+        ? CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true })
+        : { fixedScenarios: 0, removedDupRefs: 0, removedDupImgs: 0, movedDocs: 0 };
+      const diag = diagnoseScenariosCleanup();
+      const brokenAssetList = (window.CCF && CCF.assets && typeof CCF.assets.diagnoseBrokenAssetsAsync === 'function')
+        ? await CCF.assets.diagnoseBrokenAssetsAsync(appState.scenarios || [], { excludeIds: new Set((diag.deleteList || []).map(s => String(s.id))) })
+        : [];
+      diag.brokenAssetList = brokenAssetList;
+      const { renameList, mergeGroups, deleteList, mojibakeList = [], recoverChildEntries = [] } = diag;
+      const assetFixedCount = (assetDiag.removedDupRefs || 0) + (assetDiag.removedDupImgs || 0) + (assetDiag.movedDocs || 0) + (assetDiag.removedOldAssets || 0);
+      if (!renameList.length && !mergeGroups.length && !deleteList.length && !mojibakeList.length && !recoverChildEntries.length && !brokenAssetList.length) {
+        let thumbFixed = 0;
+        await (typeof window.runInSaveBatch === 'function' ? window.runInSaveBatch(async () => {
+          if (typeof window.repairScenarioTrailersAsync === 'function') {
+            thumbFixed = await window.repairScenarioTrailersAsync(appState.scenarios || [], { skipSave: true });
+          }
+          if (assetFixedCount > 0 || thumbFixed > 0) {
+            refreshAfterScenarioMutation({ skipDetailEdited: true });
+          }
+        }, { skipDetailEdited: true }) : Promise.resolve());
+        if (window.CloudSync && typeof CloudSync.purgeUploadQueue === 'function') {
+          await CloudSync.purgeUploadQueue();
+        }
+        const { deletedProjects } = await runDiskAndStorageCleanup();
+        if (typeof window.releaseScenarioDetails === 'function' && newlyHydratedIds.length) {
+          window.releaseScenarioDetails(newlyHydratedIds, { allowSavedDirty: true });
+          releasedInFlow = true;
+        }
+        toast(`✅ 整理完了：不要な部屋JSON ${deletedProjects}件を削除し、バックアップファイルをスリム化しました` + (thumbFixed ? `（サムネイル補完 ${thumbFixed}件）` : ''));
+        return;
+      }
+
+      const sel = await showScenarioCleanupDialog(diag, assetFixedCount);
+      if (!sel) {
+        if (assetFixedCount > 0) {
+          await (typeof window.runInSaveBatch === 'function'
+            ? window.runInSaveBatch(async () => { refreshAfterScenarioMutation({ skipDetailEdited: true }); }, { skipDetailEdited: true })
+            : Promise.resolve(refreshAfterScenarioMutation({ skipDetailEdited: true })));
+        }
+        return;
+      }
+      const selRename = sel.rename || [];
+      const selMerge = sel.merge || [];
+      const selDelete = sel.del || [];
+      const selRecover = sel.recover || [];
+      const selMojibake = sel.mojibake || [];
+      const selBrokenAssets = sel.brokenAssets || [];
+      const selectedTotal = selRename.length + selMerge.length + selDelete.length + selRecover.length + selMojibake.length + selBrokenAssets.length;
+      if (selectedTotal === 0) {
+        if (assetFixedCount > 0) {
+          await (typeof window.runInSaveBatch === 'function'
+            ? window.runInSaveBatch(async () => { refreshAfterScenarioMutation({ skipDetailEdited: true }); }, { skipDetailEdited: true })
+            : Promise.resolve(refreshAfterScenarioMutation({ skipDetailEdited: true })));
+        }
+        return;
+      }
+
+      const affectedIds = new Set();
+      selMerge.forEach(g => {
+        if (g && g.dst && g.dst.id) affectedIds.add(String(g.dst.id));
+        if (g && Array.isArray(g.srcs)) g.srcs.forEach(s => { if (s && s.id) affectedIds.add(String(s.id)); });
+      });
+      selRename.forEach(r => { if (r && r.sc && r.sc.id) affectedIds.add(String(r.sc.id)); });
+      selDelete.forEach(s => { if (s && s.id) affectedIds.add(String(s.id)); });
+      selMojibake.forEach(entry => {
+        const sc = (entry && entry.sc) ? entry.sc : entry;
+        if (sc && sc.id) affectedIds.add(String(sc.id));
+      });
+      selBrokenAssets.forEach(entry => {
+        if (entry && entry.sc && entry.sc.id) affectedIds.add(String(entry.sc.id));
+      });
+
+      if (typeof window.beginSuppressDetailEdited === 'function') window.beginSuppressDetailEdited();
+      try {
+        await runHistoryAndSaveBatch('重複・誤抽出シナリオを整理', [...affectedIds], async () => {
+          const toRemoveIds = new Set(selDelete.map(s => String(s.id)));
+          for (const g of selMerge) {
+            if (!g || !g.dst) continue;
+            if (typeof window.ensureScenarioHydrated === 'function') {
+              await window.ensureScenarioHydrated(g.dst.id);
+              for (const src of (g.srcs || [])) {
+                if (src && src.id) await window.ensureScenarioHydrated(src.id);
+              }
+            }
+            const hadEdit = !!(g.dst.detailEdited || g.srcs.some(s => s && s.detailEdited));
+            g.srcs.forEach(src => {
+              mergeIntoScenario(src, g.dst);
+              toRemoveIds.add(String(src.id));
+            });
+            if (g.targetTitle) g.dst.title = g.targetTitle;
+            if (g.targetSourcePath) g.dst.sourcePath = g.targetSourcePath;
+            if (hadEdit) g.dst.detailEdited = true;
+            applyFlatToBlocks(g.dst);
+            syncDerivedTagsFromFields(g.dst);
+            if (typeof window.computeScenarioUsedAssetIds === 'function') {
+              g.dst.usedAssetIds = window.computeScenarioUsedAssetIds(g.dst);
+            }
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(g.dst.id);
+          }
+          selRename.forEach(r => {
+            if (!r || !r.sc || toRemoveIds.has(String(r.sc.id))) return;
+            if (r.titleChanged) r.sc.title = r.newTitle;
+            if (r.targetSourcePath) r.sc.sourcePath = r.targetSourcePath;
+            if (r.sysToSet && !String(r.sc.system || '').trim()) r.sc.system = r.sysToSet;
+            applyFlatToBlocks(r.sc);
+            syncDerivedTagsFromFields(r.sc);
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(r.sc.id);
+          });
+          if (toRemoveIds.size) removeScenariosById(toRemoveIds);
+          if (selRecover.length) {
+            const lookup = buildScenarioLookup();
+            const rStats = { added: 0, updated: 0, touchedIds: [] };
+            for (const ent of selRecover) {
+              try {
+                if (ent.dir) {
+                  await upsertScenarioFromDir(ent.p, rStats, {
+                    inheritedSystem: ent.inheritedSystem || '',
+                    inheritedPlayerCount: ent.inheritedPlayerCount || '',
+                    inheritedLostRate: ent.inheritedLostRate || '',
+                    inheritedTags: ent.inheritedTags || [],
+                    lookup
+                  });
+                } else {
+                  const rRes = await upsertScenarioFromFilePath(ent.p, path.basename(ent.p), null, {
+                    inheritedSystem: ent.inheritedSystem || '',
+                    inheritedPlayerCount: ent.inheritedPlayerCount || '',
+                    inheritedLostRate: ent.inheritedLostRate || '',
+                    inheritedTags: ent.inheritedTags || [],
+                    lookup
+                  });
+                  if (rRes && rRes.id && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(rRes.id);
+                }
+              } catch (_) { }
+            }
+          }
+          if (selMojibake.length && typeof window.repairMojibakeScenariosAsync === 'function') {
+            await window.repairMojibakeScenariosAsync(selMojibake, { skipSave: true, skipRefresh: true });
+          }
+          if (selBrokenAssets.length && window.CCF && CCF.assets && typeof CCF.assets.repairBrokenAssetsAsync === 'function') {
+            const validBroken = selBrokenAssets.filter(entry => entry && entry.sc && !toRemoveIds.has(String(entry.sc.id)));
+            if (validBroken.length) {
+              await CCF.assets.repairBrokenAssetsAsync(validBroken, { skipSave: true, skipRefresh: true });
+            }
+          }
+          if (window.CCF && CCF.assets && typeof CCF.assets.cleanupAllScenarioAssets === 'function') {
+            CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true });
+          }
+          if (typeof window.repairScenarioTrailersAsync === 'function') {
+            await window.repairScenarioTrailersAsync(appState.scenarios || [], { skipSave: true });
+          }
+          if (window.__dbSelectionApi) window.__dbSelectionApi.clearSelection();
+          refreshAfterScenarioMutation({ skipDetailEdited: true });
+        }, { skipDetailEdited: true });
+      } finally {
+        if (typeof window.endSuppressDetailEdited === 'function') window.endSuppressDetailEdited();
       }
       if (window.CloudSync && typeof CloudSync.purgeUploadQueue === 'function') {
         await CloudSync.purgeUploadQueue();
       }
-      if (assetFixedCount > 0 || thumbFixed > 0) {
-        refreshAfterScenarioMutation({ skipDetailEdited: true });
-      }
       const { deletedProjects } = await runDiskAndStorageCleanup();
-      toast(`✅ 整理完了：不要な部屋JSON ${deletedProjects}件を削除し、バックアップファイルをスリム化しました` + (thumbFixed ? `（サムネイル補完 ${thumbFixed}件）` : ''));
-      return;
-    }
-
-    const lines = ['現在のシナリオ一覧を診断した結果、以下の整理対象が見つかりました：\n'];
-    if (renameList.length) {
-      const samples = renameList.filter(r => r.titleChanged).slice(0, 3).map(r => `  ・${r.oldTitle} → ${r.newTitle}`);
-      lines.push(`① タイトル表記の自動整理（＋システム名補完）：${renameList.length}件`);
-      if (samples.length) lines.push(...samples);
-    }
-    if (mergeGroups.length) {
-      const samples = mergeGroups.slice(0, 3).map(g => {
-        const m0 = g.targetTitle || ((window.CCFModel && CCFModel.cleanseTitle) ? (CCFModel.cleanseTitle(g.dst.title) || g.dst.title) : g.dst.title);
-        return `  ・${[g.dst.title, ...g.srcs.map(s => s.title)].slice(0, 3).join(' ＋ ')} → 「${m0}」`;
-      });
-      lines.push(`② 重複・表記ゆれ・分割登録の自動統合：${mergeGroups.length}グループ（重複カード ${mergeDropCount}件を統合）`);
-      if (samples.length) lines.push(...samples);
-    }
-    if (deleteList.length) {
-      const samples = deleteList.slice(0, 4).map(s => `  ・${s.title || '(無題)'}`);
-      lines.push(`③ 誤登録された分類名・サブフォルダカードの削除：${deleteList.length}件`);
-      if (samples.length) lines.push(...samples);
-    }
-    if (recoverChildEntries.length) {
-      lines.push(`   ↳ 分類フォルダ配下の実シナリオを再登録：${recoverChildEntries.length}件`);
-    }
-    if (mojibakeList.length) {
-      const samples = mojibakeList.slice(0, 3).map(s => `  ・${s.title || '(無題)'}`);
-      lines.push(`④ 文字化けしたあらすじ・ブロックの自動修復：${mojibakeList.length}件`);
-      if (samples.length) lines.push(...samples);
-    }
-    if (assetFixedCount > 0) {
-      lines.push(`⑤ シナリオ内の重複素材・NPC/文書混入の整理：${assetFixedCount}件（実行済み）`);
-    }
-    lines.push('\n※ 実行後も Ctrl+Z で元の状態に戻せます。');
-
-    const ok = await appConfirm(lines.join('\n'), {
-      title: '🧹 重複・誤抽出を整理',
-      okText: '✨ 一括で整理・統合を実行する',
-      cancelText: 'キャンセル'
-    });
-    if (!ok) {
-      if (assetFixedCount > 0) refreshAfterScenarioMutation({ skipDetailEdited: true });
-      return;
-    }
-
-    if (window.AppHistory) AppHistory.checkpoint('重複・誤抽出シナリオを整理');
-    if (typeof window.beginSuppressDetailEdited === 'function') window.beginSuppressDetailEdited();
-    try {
-      const toRemoveIds = new Set(deleteList.map(s => String(s.id)));
-      mergeGroups.forEach(g => {
-        const hadEdit = !!(g.dst.detailEdited || g.srcs.some(s => s && s.detailEdited));
-        g.srcs.forEach(src => {
-          mergeIntoScenario(src, g.dst);
-          toRemoveIds.add(String(src.id));
-        });
-        if (g.targetTitle) g.dst.title = g.targetTitle;
-        if (g.targetSourcePath) g.dst.sourcePath = g.targetSourcePath;
-        if (hadEdit) g.dst.detailEdited = true;
-        applyFlatToBlocks(g.dst);
-        syncDerivedTagsFromFields(g.dst);
-      });
-      renameList.forEach(r => {
-        if (r.titleChanged) r.sc.title = r.newTitle;
-        if (r.targetSourcePath) r.sc.sourcePath = r.targetSourcePath;
-        if (r.sysToSet && !String(r.sc.system || '').trim()) r.sc.system = r.sysToSet;
-        applyFlatToBlocks(r.sc);
-        syncDerivedTagsFromFields(r.sc);
-      });
-      removeScenariosById(toRemoveIds);
-      if (recoverChildEntries.length) {
-        const lookup = buildScenarioLookup();
-        const rStats = { added: 0, updated: 0, touchedIds: [] };
-        for (const ent of recoverChildEntries) {
-          try {
-            if (ent.dir) {
-              await upsertScenarioFromDir(ent.p, rStats, {
-                inheritedSystem: ent.inheritedSystem || '',
-                inheritedPlayerCount: ent.inheritedPlayerCount || '',
-                inheritedLostRate: ent.inheritedLostRate || '',
-                inheritedTags: ent.inheritedTags || [],
-                lookup
-              });
-            } else {
-              await upsertScenarioFromFilePath(ent.p, path.basename(ent.p), null, {
-                inheritedSystem: ent.inheritedSystem || '',
-                inheritedPlayerCount: ent.inheritedPlayerCount || '',
-                inheritedLostRate: ent.inheritedLostRate || '',
-                inheritedTags: ent.inheritedTags || [],
-                lookup
-              });
-            }
-          } catch (_) { }
-        }
+      if (typeof window.releaseScenarioDetails === 'function' && newlyHydratedIds.length) {
+        window.releaseScenarioDetails(newlyHydratedIds, { allowSavedDirty: true });
+        releasedInFlow = true;
       }
-      if (typeof window.repairMojibakeScenariosAsync === 'function') {
-        await window.repairMojibakeScenariosAsync(appState.scenarios || [], { skipSave: true, skipRefresh: true });
-      }
-      if (window.CCF && CCF.assets && typeof CCF.assets.cleanupAllScenarioAssets === 'function') {
-        CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true });
-      }
-      if (typeof window.repairScenarioTrailersAsync === 'function') {
-        await window.repairScenarioTrailersAsync(appState.scenarios || [], { skipSave: true });
-      }
-      if (window.__dbSelectionApi) window.__dbSelectionApi.clearSelection();
-      refreshAfterScenarioMutation({ skipDetailEdited: true });
+      toast(`✅ 整理完了（${selectedTotal}件を実行）：不要な部屋JSON ${deletedProjects}件を削除し、バックアップファイルをスリム化しました`);
     } finally {
-      if (typeof window.endSuppressDetailEdited === 'function') window.endSuppressDetailEdited();
+      if (!releasedInFlow && typeof window.releaseScenarioDetails === 'function' && newlyHydratedIds.length) {
+        window.releaseScenarioDetails(newlyHydratedIds, { allowSavedDirty: false });
+      }
     }
-    if (window.CloudSync && typeof CloudSync.purgeUploadQueue === 'function') {
-      await CloudSync.purgeUploadQueue();
-    }
-    const { deletedProjects } = await runDiskAndStorageCleanup();
-    toast(`✅ 整理完了：不要な部屋JSON ${deletedProjects}件を削除し、バックアップファイルをスリム化しました`);
   }
 
-  function runSilentScenarioAutoCleanup() {
+  async function runSilentScenarioAutoCleanup() {
     const diag = diagnoseScenariosCleanup();
     const { renameList, mergeGroups, deleteList } = diag;
     if (!renameList.length && !mergeGroups.length && !deleteList.length) return 0;
+    const needIds = new Set();
+    mergeGroups.forEach(g => {
+      if (g && g.dst && g.dst.id) needIds.add(String(g.dst.id));
+      if (g && Array.isArray(g.srcs)) g.srcs.forEach(s => { if (s && s.id) needIds.add(String(s.id)); });
+    });
+    renameList.forEach(r => { if (r && r.sc && r.sc.id) needIds.add(String(r.sc.id)); });
+    deleteList.forEach(s => { if (s && s.id) needIds.add(String(s.id)); });
+    if (needIds.size && typeof window.ensureScenariosHydratedBatch === 'function') {
+      await window.ensureScenariosHydratedBatch([...needIds], { chunkSize: 20 });
+    } else if (needIds.size && typeof window.ensureScenarioHydrated === 'function') {
+      for (const hid of needIds) await window.ensureScenarioHydrated(hid);
+    }
     let fixed = 0;
     const toRemoveIds = new Set(deleteList.map(s => String(s.id)));
     mergeGroups.forEach(g => {
-      const hadEdit = !!(g.dst.detailEdited || g.srcs.some(s => s && s.detailEdited));
+      const hadEdit = !!(g.dst.detailEdited || g.dst.titleEdited || g.srcs.some(s => s && (s.detailEdited || s.titleEdited)));
       g.srcs.forEach(src => {
         mergeIntoScenario(src, g.dst);
         toRemoveIds.add(String(src.id));
         fixed++;
       });
-      if (g.targetTitle) g.dst.title = g.targetTitle;
+      if (g.targetTitle && !g.dst.titleEdited) g.dst.title = g.targetTitle;
       if (g.targetSourcePath) g.dst.sourcePath = g.targetSourcePath;
       if (hadEdit) g.dst.detailEdited = true;
       applyFlatToBlocks(g.dst);
       syncDerivedTagsFromFields(g.dst);
+      if (typeof window.computeScenarioUsedAssetIds === 'function') {
+        g.dst.usedAssetIds = window.computeScenarioUsedAssetIds(g.dst);
+      }
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(g.dst.id);
     });
     renameList.forEach(r => {
-      if (r.titleChanged) { r.sc.title = r.newTitle; fixed++; }
+      if (r.titleChanged && !r.sc.titleEdited && !r.sc.detailEdited) { r.sc.title = r.newTitle; fixed++; }
       if (r.targetSourcePath) r.sc.sourcePath = r.targetSourcePath;
       if (r.sysToSet && !String(r.sc.system || '').trim()) { r.sc.system = r.sysToSet; fixed++; }
       applyFlatToBlocks(r.sc);
       syncDerivedTagsFromFields(r.sc);
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(r.sc.id);
     });
     fixed += removeScenariosById(toRemoveIds);
     return fixed;
   }
   window.runSilentScenarioAutoCleanup = runSilentScenarioAutoCleanup;
 
+  const getCardScenarioId = card => (card && card.dataset) ? (card.dataset.scenarioId || card.dataset.sid || '') : '';
+  const findDragCard = target => target && target.closest && target.closest('#dbCardContainer .scenario-db-card[data-scenario-id], #dbCardContainer .scenario-db-card[data-sid]');
+
   document.addEventListener('dragstart', e => {
-    const card = e.target.closest && e.target.closest('#dbCardContainer .scenario-db-card[data-sid]');
+    const card = findDragCard(e.target);
     if (!card) return;
     if (e.target.closest('a,button,input,select,.fav-star')) { e.preventDefault(); return; }
-    dragMergeSid = card.dataset.sid;
+    const sid = getCardScenarioId(card);
+    if (!sid) return;
+    dragMergeSid = sid;
     stopHoverShow();
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/x-taku-scenario', dragMergeSid);
@@ -1286,9 +1684,10 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   });
   document.addEventListener('dragover', e => {
     if (!dragMergeSid) return;
-    const card = e.target.closest && e.target.closest('#dbCardContainer .scenario-db-card[data-sid]');
+    const card = findDragCard(e.target);
     document.querySelectorAll('#dbCardContainer .scenario-db-card.merge-drop-target').forEach(el => { if (el !== card) el.classList.remove('merge-drop-target'); });
-    if (card && card.dataset.sid !== dragMergeSid) {
+    const targetSid = getCardScenarioId(card);
+    if (card && targetSid && targetSid !== dragMergeSid) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
       card.classList.add('merge-drop-target');
@@ -1296,7 +1695,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   });
   document.addEventListener('dragleave', e => {
     if (!dragMergeSid) return;
-    const card = e.target.closest && e.target.closest('#dbCardContainer .scenario-db-card[data-sid]');
+    const card = findDragCard(e.target);
     if (card && !card.contains(e.relatedTarget)) card.classList.remove('merge-drop-target');
   });
   document.addEventListener('dragend', () => { dragMergeSid = null; clearMergeMarkers(); });
@@ -1304,11 +1703,12 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     if (!dragMergeSid) return;
     const srcId = dragMergeSid;
     dragMergeSid = null;
-    const card = e.target.closest && e.target.closest('#dbCardContainer .scenario-db-card[data-sid]');
+    const card = findDragCard(e.target);
     clearMergeMarkers();
-    if (!card || card.dataset.sid === srcId) return;
+    const dstId = getCardScenarioId(card);
+    if (!card || !dstId || dstId === srcId) return;
     e.preventDefault();
-    mergeScenariosWithConfirm(srcId, card.dataset.sid).catch(er => { logSoft('mergeDrop', er); toast('❌ 統合に失敗しました：' + (er.message || er)); });
+    mergeScenariosWithConfirm(srcId, dstId).catch(er => { logSoft('mergeDrop', er); toast('❌ 統合に失敗しました：' + (er.message || er)); });
   });
 
   // ---- ライブラリ上部ボタン（シナリオ監視フォルダ設定＆同期・フォルダ一括登録・PDF/ZIP登録） ----
@@ -1357,7 +1757,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   }
 
   const getDecodeFn = () => (window.CCF && CCF.scan && CCF.scan.decodeTextBytes) || window.decodeTextBytes;
-  const getMojibakeFn = () => (window.CCF && CCF.scan && CCF.scan.isMojibakeText) || window.isMojibakeText;
+  const getMojibakeFn = () => window.isMojibakeText || (window.CCF && CCF.scan && CCF.scan.isMojibakeText);
 
   function textSnippetFromRaw(raw, name) {
     let s = String(raw || '');
@@ -1377,16 +1777,73 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     return '';
   }
 
+  function normScenarioSourcePath(p) {
+    return (typeof window.getScenarioSourcePathKey === 'function')
+      ? window.getScenarioSourcePathKey(p)
+      : String(p || '').normalize('NFKC').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  }
   function buildScenarioLookup() {
     const byPath = new Map(), byTitle = new Map();
     const normKey = t => (window.CCF && CCF.dnd && CCF.dnd.normalizeForMatch) ? CCF.dnd.normalizeForMatch(t) : String(t || '').trim().toLowerCase();
     appState.scenarios.forEach(s => {
       if (!s) return;
-      if (s.sourcePath) byPath.set(String(s.sourcePath).toLowerCase(), s);
+      if (s.sourcePath) {
+        const pk = normScenarioSourcePath(s.sourcePath);
+        if (pk) byPath.set(pk, s);
+      }
       const k = normKey(s.title);
       if (k && !byTitle.has(k)) byTitle.set(k, s);
     });
     return { byPath, byTitle, normKey };
+  }
+
+  function getShellIpc() {
+    return (typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && window.CCF && CCF.electron && CCF.electron.ipcRenderer) ? CCF.electron.ipcRenderer : null;
+  }
+
+  async function shellPathsExistsBatch(paths) {
+    const out = {};
+    const list = Array.isArray(paths) ? paths.filter(p => typeof p === 'string' && p) : [];
+    if (!list.length) return out;
+    if (window.CCF && CCF.assets && typeof CCF.assets.primePathExistsBatch === 'function') {
+      return await CCF.assets.primePathExistsBatch(list);
+    }
+    const ipc = getShellIpc();
+    if (ipc) {
+      try {
+        const m = await ipc.invoke('taku:paths-exists-batch', list);
+        return (m && typeof m === 'object') ? m : out;
+      } catch (_) { return out; }
+    }
+    if (typeof fs !== 'undefined' && fs) {
+      for (const p of list) {
+        try { out[p] = fs.existsSync(p); } catch (_) { out[p] = false; }
+      }
+    }
+    return out;
+  }
+
+  async function readTextDocBytesDecodedAsync(fp, maxBytes) {
+    if (!fp || typeof fs === 'undefined' || !fs) return '';
+    if (!fs.promises || !fs.promises.open) return readTextDocBytesDecoded(fp, maxBytes);
+    let fh = null;
+    try {
+      const st = await fs.promises.stat(fp);
+      const dec = getDecodeFn();
+      if (st.size <= 262144) {
+        const buf = await fs.promises.readFile(fp);
+        return dec ? dec(buf) : '';
+      }
+      const cap = Math.max(8192, maxBytes || 32768);
+      fh = await fs.promises.open(fp, 'r');
+      const buf = Buffer.alloc(cap);
+      const rr = await fh.read(buf, 0, buf.length, 0);
+      let slice = buf.subarray(0, rr.bytesRead || 0);
+      const nl = slice.lastIndexOf(0x0A);
+      if (nl > 512) slice = slice.subarray(0, nl);
+      return dec ? dec(slice) : '';
+    } catch (_) { return ''; }
+    finally { if (fh) { try { await fh.close(); } catch (_) { } } }
   }
 
   function readTextDocBytesDecoded(fp, maxBytes) {
@@ -1457,7 +1914,85 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     return out;
   }
 
-  async function extractSynopsisFromDocsSyncOrAsync(_sc, _extraPaths) {
+  async function collectCandidateDocPathsForRepairAsync(sc, extraPaths) {
+    const ipc = getShellIpc();
+    if (!ipc) return collectCandidateDocPathsForRepair(sc, extraPaths);
+    const out = [], seen = new Set();
+    const addPath = p => {
+      if (!p || typeof p !== 'string') return;
+      const k = p.replace(/\//g, '\\').trim().toLowerCase();
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(p);
+    };
+    (extraPaths || []).forEach(addPath);
+    if (sc && Array.isArray(sc.docs)) {
+      sc.docs.forEach(d => {
+        if (!d) return;
+        if (d.path) addPath(d.path);
+        if (d.ref && d.ref !== d.path) addPath(d.ref);
+        if (IS_ELECTRON && typeof path !== 'undefined' && typeof DATA_ROOT !== 'undefined' && DATA_ROOT && d.rel) {
+          try { addPath(path.resolve(DATA_ROOT, d.rel)); } catch (_) { }
+        }
+      });
+    }
+    if (IS_ELECTRON && sc && sc.sourcePath) {
+      try {
+        const ex = await shellPathsExistsBatch([sc.sourcePath]);
+        if (ex && ex[sc.sourcePath]) {
+          let isFile = false, isDir = false;
+          if (typeof fs !== 'undefined' && fs && fs.promises && fs.promises.stat) {
+            const st = await fs.promises.stat(sc.sourcePath);
+            isFile = st.isFile();
+            isDir = st.isDirectory();
+          }
+          if (isFile && /\.(?:txt|md|markdown|html?|pdf)$/i.test(sc.sourcePath)) {
+            addPath(sc.sourcePath);
+          } else if (isDir) {
+            const items = await ipc.invoke('taku:scan-dir-async', {
+              rootPath: sc.sourcePath,
+              maxDepth: 2,
+              exts: ['.txt', '.md', '.markdown', '.html', '.htm', '.pdf'],
+              includeMeta: false,
+              includeDirs: false
+            });
+            (Array.isArray(items) ? items : []).forEach(it => { if (it && it.path) addPath(it.path); });
+          }
+        }
+      } catch (_) { }
+    }
+    return out;
+  }
+
+  async function extractSynopsisFromDocsSyncOrAsync(sc, extraPaths) {
+    if (!IS_ELECTRON || typeof fs === 'undefined' || !fs || !sc) return '';
+    const cands = (await collectCandidateDocPathsForRepairAsync(sc, extraPaths))
+      .filter(p => /\.(?:txt|md|markdown|html?)$/i.test(String(p || '')));
+    if (!cands.length) return '';
+    const rank = fp => {
+      const bn = String(fp || '').split(/[\\/]/).pop().toLowerCase();
+      let s = 0;
+      if (/readme|あらすじ|概要|トレーラー|イントロ|intro|trailer|synopsis/i.test(bn)) s += 10;
+      if (/kp|真相|ネタバレ|解答|ho\d*|ログ|log/i.test(bn)) s -= 10;
+      return s;
+    };
+    cands.sort((a, b) => rank(b) - rank(a));
+    const topCands = cands.slice(0, 6);
+    const exMap = await shellPathsExistsBatch(topCands);
+    for (const fp of topCands) {
+      try {
+        if (!exMap[fp]) continue;
+        const raw = await readTextDocBytesDecodedAsync(fp, 65536);
+        if (!raw) continue;
+        let snip = textSnippetFromRaw(raw, fp);
+        if (!snip) continue;
+        if (typeof window.sanitizeMojibakeString === 'function') {
+          snip = window.sanitizeMojibakeString(snip, { isSynopsis: true });
+        }
+        const isBad = typeof window.isGarbageSynopsisText === 'function' ? window.isGarbageSynopsisText(snip) : false;
+        if (snip && snip.length >= 12 && !isBad) return snip;
+      } catch (_) { }
+    }
     return '';
   }
   window.extractSynopsisFromDocsSyncOrAsync = extractSynopsisFromDocsSyncOrAsync;
@@ -1466,15 +2001,46 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const scenarios = Array.isArray(list) ? list : ((typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios : []);
     const pendingSet = (window.__mojibakeRepairPendingIds instanceof Set) ? window.__mojibakeRepairPendingIds : null;
     let changed = false, repairedCount = 0;
-    for (const sc of scenarios) {
+    for (const rawItem of scenarios) {
+      const sc = (rawItem && rawItem.sc) ? rawItem.sc : rawItem;
       if (!sc || !sc.id) continue;
+      if (sc._detailHydrated === false) {
+        if (pendingSet && pendingSet.has(String(sc.id)) && typeof window.ensureScenarioHydrated === 'function') {
+          await window.ensureScenarioHydrated(sc.id);
+        } else {
+          continue;
+        }
+      }
+      let scChanged = false;
       const res = (typeof window.clearScenarioMojibakeFields === 'function')
         ? window.clearScenarioMojibakeFields(sc)
         : { cleared: false, needSynopsisRepair: false };
-      if (res.cleared) {
+      if (res.cleared) scChanged = true;
+      if (res.needSynopsisRepair && !String(sc.trailer || '').trim()) {
+        const extracted = await extractSynopsisFromDocsSyncOrAsync(sc);
+        if (extracted) {
+          sc.trailer = extracted;
+          scChanged = true;
+          const fillIntro = arr => {
+            if (!Array.isArray(arr)) return;
+            const intro = arr.find(b => b && (b.id === 'intro' || /あらすじ|概要|トレーラー|イントロ|synopsis|trailer|intro/i.test(String(b.label || b.keyName || ''))));
+            if (intro && !String(intro.val || '').trim()) intro.val = extracted;
+          };
+          fillIntro(sc.fullBlockData);
+          fillIntro(sc.publicBlocks);
+        }
+      }
+      if (scChanged || (typeof window.detectScenarioMojibakeTargets === 'function' && window.detectScenarioMojibakeTargets(sc).length > 0)) {
+        if (typeof applyFlatToBlocks === 'function') applyFlatToBlocks(sc);
+        const postRes = (typeof window.clearScenarioMojibakeFields === 'function')
+          ? window.clearScenarioMojibakeFields(sc)
+          : { cleared: false };
+        if (postRes.cleared) scChanged = true;
+      }
+      if (scChanged) {
         changed = true;
         repairedCount++;
-        if (typeof applyFlatToBlocks === 'function') applyFlatToBlocks(sc);
+        if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       }
       if (pendingSet) pendingSet.delete(String(sc.id));
     }
@@ -1494,7 +2060,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     if (!dnd || typeof dnd.pickTrailer !== 'function') return 0;
     let fixed = 0;
     for (const sc of scenarios) {
-      if (!sc || sc.imageUrl) continue;
+      if (!sc || sc.imageUrl || sc._detailHydrated === false) continue;
       const cands = [];
       (sc.images || []).forEach(im => {
         if (im && (im.dataUrl || im.thumbRef || im.path)) {
@@ -1512,12 +2078,16 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       const best = dnd.pickTrailer(cands);
       if (!best) continue;
       let du = best.dataUrl || '';
-      if (!du && best.path && IS_ELECTRON && typeof fs !== 'undefined' && fs && fs.existsSync(best.path)) {
-        try { du = await readElectronImage(best.path, best.name); } catch (_) { du = ''; }
+      if (!du && best.path && IS_ELECTRON) {
+        const ex = await shellPathsExistsBatch([best.path]);
+        if (ex && ex[best.path]) {
+          try { du = await readElectronImage(best.path, best.name); } catch (_) { du = ''; }
+        }
       }
       if (du) {
         if (dnd.setTrailerImage) dnd.setTrailerImage(sc, du, best.name);
         else sc.imageUrl = du;
+        if (sc.id && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         fixed++;
       }
     }
@@ -1554,27 +2124,33 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const inheritedSystem = (opts && opts.inheritedSystem) || parsedTitle.system || '';
     const inheritedMeta = {
       system: inheritedSystem,
-      playerCount: (opts && opts.inheritedPlayerCount) || '',
+      playerCount: (opts && opts.inheritedPlayerCount) || parsedTitle.playerCount || '',
       lostRate: (opts && opts.inheritedLostRate) || '',
       tags: Array.isArray(opts && opts.inheritedTags) ? opts.inheritedTags : []
     };
     const lookup = opts && opts.lookup;
-    const pathKey = String(dirPath).toLowerCase();
+    const pathKey = normScenarioSourcePath(dirPath);
     const titleKey = lookup ? lookup.normKey(title) : '';
     let sc = lookup
-      ? (lookup.byPath.get(pathKey) || (titleKey ? lookup.byTitle.get(titleKey) : null))
-      : appState.scenarios.find(s => (s.sourcePath && s.sourcePath === dirPath) || titlesSame(s.title, title));
+      ? ((pathKey && lookup.byPath.get(pathKey)) || (titleKey ? lookup.byTitle.get(titleKey) : null))
+      : appState.scenarios.find(s => (s.sourcePath && normScenarioSourcePath(s.sourcePath) === pathKey) || titlesSame(s.title, title));
     const isNew = !sc;
     if (!sc) {
-      sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], sourcePath: dirPath };
+      sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], sourcePath: dirPath, _detailHydrated: true };
       appState.scenarios.push(sc);
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       if (lookup) {
         lookup.byPath.set(pathKey, sc);
         if (titleKey) lookup.byTitle.set(titleKey, sc);
       }
-    } else if (!sc.sourcePath || isAncestorPath(dirPath, sc.sourcePath)) {
-      sc.sourcePath = dirPath;
-      if (lookup) lookup.byPath.set(pathKey, sc);
+    } else {
+      if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+        await window.ensureScenarioHydrated(sc.id);
+      }
+      if (!sc.sourcePath || isAncestorPath(dirPath, sc.sourcePath)) {
+        sc.sourcePath = dirPath;
+        if (lookup) lookup.byPath.set(pathKey, sc);
+      }
     }
     let changed = isNew;
     if (typeof window.clearScenarioMojibakeFields === 'function') {
@@ -1595,7 +2171,11 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     if (!Array.isArray(sc.images)) sc.images = [];
     const isDocFile = (nm, tp) => (dnd && typeof dnd.isDocAssetName === 'function') ? (tp === 'pdf' || tp === 'doc' || dnd.isDocAssetName(nm)) : (tp === 'pdf' || tp === 'doc' || /\.(pdf|txt|html?|md|docx?)$/i.test(String(nm || '')));
     const refs = [], imgs = [], zips = [], pdfs = [], docs = [];
-    const scanItems = (dnd && dnd.scanFolder) ? (dnd.scanFolder(dirPath, { skipStat: true }).items || []) : null;
+    const ipc = getShellIpc();
+    const libMod = window.CCF && CCF.library;
+    const scanItems = (ipc && libMod && typeof libMod.scanFolderAsync === 'function')
+      ? ((await libMod.scanFolderAsync(dirPath, { skipStat: true })).items || [])
+      : ((dnd && dnd.scanFolder) ? (dnd.scanFolder(dirPath, { skipStat: true }).items || []) : null);
     if (scanItems) {
       const stripAsset = (dnd && typeof dnd.stripAssetExt === 'function') ? dnd.stripAssetExt : (n => String(n || '').replace(/\.(?:png|jpe?g|gif|webp|bmp|svg|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov|pdf|txt|md|html?|docx?|zip|json)$/i, '').trim() || String(n || ''));
       scanItems.forEach(it => {
@@ -1713,6 +2293,12 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     }
     applyFlatToBlocks(sc);
     if (syncDerivedTagsFromFields(sc)) changed = true;
+    if ((isNew || changed) && sc.id) {
+      if (typeof window.computeScenarioUsedAssetIds === 'function') {
+        sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+      }
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+    }
     if (isNew) stats.added++; else if (changed) stats.updated++;
     if (stats && Array.isArray(stats.touchedIds)) stats.touchedIds.push(sc.id);
   }
@@ -1730,27 +2316,33 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const inheritedSystem = (opts && opts.inheritedSystem) || parsedTitle.system || '';
     const inheritedMeta = {
       system: inheritedSystem,
-      playerCount: (opts && opts.inheritedPlayerCount) || '',
+      playerCount: (opts && opts.inheritedPlayerCount) || parsedTitle.playerCount || '',
       lostRate: (opts && opts.inheritedLostRate) || '',
       tags: Array.isArray(opts && opts.inheritedTags) ? opts.inheritedTags : []
     };
     const lookup = opts && opts.lookup;
-    const pathKey = fp ? String(fp).toLowerCase() : '';
+    const pathKey = fp ? normScenarioSourcePath(fp) : '';
     const titleKey = lookup ? lookup.normKey(title) : '';
     let sc = lookup
       ? ((pathKey && lookup.byPath.get(pathKey)) || (titleKey ? lookup.byTitle.get(titleKey) : null))
-      : appState.scenarios.find(s => (fp && s.sourcePath === fp) || titlesSame(s.title, title));
+      : appState.scenarios.find(s => (fp && s.sourcePath && normScenarioSourcePath(s.sourcePath) === pathKey) || titlesSame(s.title, title));
     const isNew = !sc;
     if (!sc) {
-      sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], sourcePath: fp || '' };
+      sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], sourcePath: fp || '', _detailHydrated: true };
       appState.scenarios.push(sc);
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       if (lookup) {
         if (pathKey) lookup.byPath.set(pathKey, sc);
         if (titleKey) lookup.byTitle.set(titleKey, sc);
       }
-    } else if (fp && !sc.sourcePath) {
-      sc.sourcePath = fp;
-      if (lookup && pathKey) lookup.byPath.set(pathKey, sc);
+    } else {
+      if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+        await window.ensureScenarioHydrated(sc.id);
+      }
+      if (fp && !sc.sourcePath) {
+        sc.sourcePath = fp;
+        if (lookup && pathKey) lookup.byPath.set(pathKey, sc);
+      }
     }
     let changed = isNew;
     if (typeof window.clearScenarioMojibakeFields === 'function') {
@@ -1809,23 +2401,34 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     }
     applyFlatToBlocks(sc);
     if (syncDerivedTagsFromFields(sc)) changed = true;
+    if ((isNew || changed) && sc.id) {
+      if (typeof window.computeScenarioUsedAssetIds === 'function') {
+        sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+      }
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+    }
     return { isNew, changed, id: sc.id };
   }
 
   async function importFolderRootElectron(rootDir, opts) {
     const stats = { added: 0, updated: 0, touchedIds: [] };
-    if (!IS_ELECTRON || !fs || !fs.existsSync(rootDir)) return stats;
+    if (!IS_ELECTRON || !rootDir) return stats;
+    const ex = await shellPathsExistsBatch([rootDir]);
+    if (!ex || !ex[rootDir]) return stats;
     const isWatchRoot = !!(opts && opts.isWatchRoot);
     const lib = window.CCF && CCF.library;
+    const ipc = getShellIpc();
     if (lib && lib.setSyncing) lib.setSyncing(true);
     if (typeof window.beginSuppressDetailEdited === 'function') window.beginSuppressDetailEdited();
-    try {
+    const runBody = async () => {
       const dnd = window.CCF && CCF.dnd;
-      const entries = (dnd && typeof dnd.discoverScenarioEntries === 'function')
-        ? dnd.discoverScenarioEntries(rootDir, { maxDepth: 5, isWatchRoot })
-        : fs.readdirSync(rootDir, { withFileTypes: true })
-          .filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== '__MACOSX' && e.name !== 'node_modules' && e.name !== '_TRPG_Data')
-          .map(e => ({ p: path.join(rootDir, e.name), dir: true, type: 'dir', inheritedSystem: '', inheritedPlayerCount: '', inheritedTags: [] }));
+      const entries = (ipc && lib && typeof lib.discoverScenarioEntriesAsync === 'function')
+        ? await lib.discoverScenarioEntriesAsync(rootDir, { maxDepth: 5, isWatchRoot })
+        : ((dnd && typeof dnd.discoverScenarioEntries === 'function')
+          ? dnd.discoverScenarioEntries(rootDir, { maxDepth: 5, isWatchRoot })
+          : fs.readdirSync(rootDir, { withFileTypes: true })
+            .filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== '__MACOSX' && e.name !== 'node_modules' && e.name !== '_TRPG_Data')
+            .map(e => ({ p: path.join(rootDir, e.name), dir: true, type: 'dir', inheritedSystem: '', inheritedPlayerCount: '', inheritedTags: [] })));
       const lookup = buildScenarioLookup();
       for (const ent of entries) {
         if (ent.dir) {
@@ -1853,12 +2456,17 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         if (mjR && mjR.repairedCount) stats.updated += mjR.repairedCount;
       }
       if (window.CCF && CCF.assets && typeof CCF.assets.cleanupAllScenarioAssets === 'function') {
-        CCF.assets.cleanupAllScenarioAssets();
+        CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true });
       }
       if (typeof window.repairScenarioTrailersAsync === 'function') {
         await window.repairScenarioTrailersAsync(appState.scenarios || [], { skipSave: true });
       }
       return stats;
+    };
+    try {
+      return (typeof window.runInSaveBatch === 'function')
+        ? await window.runInSaveBatch(runBody, { skipDetailEdited: true, skipRefresh: true })
+        : await runBody();
     } finally {
       if (typeof window.endSuppressDetailEdited === 'function') window.endSuppressDetailEdited();
       if (lib && lib.setSyncing) lib.setSyncing(false);
@@ -1969,7 +2577,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     }
 
     if (typeof window.beginSuppressDetailEdited === 'function') window.beginSuppressDetailEdited();
-    try {
+    const runWebBody = async () => {
       for (const grp of groups) {
         if (isCatDir(grp.title)) continue;
         const parsedTitle = (M && M.extractTitleAndSystem)
@@ -1980,15 +2588,17 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         const inheritedSystem = grp.inheritedSystem || parsedTitle.system || '';
         const inheritedMeta = {
           system: inheritedSystem,
-          playerCount: grp.inheritedPlayerCount || '',
+          playerCount: grp.inheritedPlayerCount || parsedTitle.playerCount || '',
           lostRate: grp.inheritedLostRate || '',
           tags: Array.isArray(grp.inheritedTags) ? grp.inheritedTags : []
         };
         let sc = appState.scenarios.find(s => titlesSame(s.title, title));
         const isNew = !sc;
         if (!sc) {
-          sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS] };
+          sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], _detailHydrated: true };
           appState.scenarios.push(sc);
+        } else if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+          await window.ensureScenarioHydrated(sc.id);
         }
         if (!Array.isArray(sc.images)) sc.images = [];
         let changed = isNew;
@@ -2119,6 +2729,12 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         }
         applyFlatToBlocks(sc);
         if (syncDerivedTagsFromFields(sc)) changed = true;
+        if ((isNew || changed) && sc.id) {
+          if (typeof window.computeScenarioUsedAssetIds === 'function') {
+            sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+          }
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+        }
         stats.touchedIds.push(sc.id);
         if (isNew) stats.added++; else if (changed) stats.updated++;
       }
@@ -2128,6 +2744,11 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       }
       await repairScenarioTrailersAsync(appState.scenarios || [], { skipSave: true });
       return stats;
+    };
+    try {
+      return (typeof window.runInSaveBatch === 'function')
+        ? await window.runInSaveBatch(runWebBody, { skipDetailEdited: true, skipRefresh: true })
+        : await runWebBody();
     } finally {
       if (typeof window.endSuppressDetailEdited === 'function') window.endSuppressDetailEdited();
     }
@@ -2145,23 +2766,25 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
 
   function finishLibraryImport(stats, label, opts) {
     if (window.CCF && CCF.assets) {
-      if (typeof CCF.assets.cleanupAllScenarioAssets === 'function') CCF.assets.cleanupAllScenarioAssets();
+      if (typeof CCF.assets.cleanupAllScenarioAssets === 'function') CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true });
       if (typeof CCF.assets.invalidateUnified === 'function') CCF.assets.invalidateUnified(null, true);
+      if (typeof CCF.assets.invalidateUsage === 'function') CCF.assets.invalidateUsage();
     }
     dbSig = '';
-    dbLimit = DB_CHUNK_SIZE;
-    dbPageState = null;
+    if (typeof window.bumpSidebarTagVersion === 'function') window.bumpSidebarTagVersion();
     if (typeof window.primeScenarioSigs === 'function' && stats && Array.isArray(stats.touchedIds) && stats.touchedIds.length) {
       window.primeScenarioSigs(stats.touchedIds);
     }
     saveState(false, { skipDetailEdited: true });
-    populateScenarioDBSelect();
-    renderDBView(true);
-    if (typeof renderSidebarTags === 'function') renderSidebarTags();
-    if (typeof renderGalleryAll === 'function') renderGalleryAll();
-    if (window.CCF && CCF.S && CCF.S.ready) {
-      try { CCF.buildProjectSelect(); } catch (_) {}
-      if (CCF.library) CCF.library.render();
+    if (!(typeof window.isInSaveBatch === 'function' && window.isInSaveBatch())) {
+      populateScenarioDBSelect();
+      renderDBView(true);
+      if (typeof renderSidebarTags === 'function') renderSidebarTags({ reuseAgg: true });
+      if (typeof renderGalleryAll === 'function') renderGalleryAll();
+      if (window.CCF && CCF.S && CCF.S.ready) {
+        try { CCF.buildProjectSelect(); } catch (_) {}
+        if (CCF.library) CCF.library.render();
+      }
     }
     const added = (stats && stats.added) || 0, updated = (stats && stats.updated) || 0;
     if (opts && opts.isWatchSync) {
@@ -2261,26 +2884,35 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         && !(sc.docs && sc.docs.length)
         && (!window.CCF || !CCF.readProject || !((CCF.readProject(String(sc.id)).refs || []).length));
 
-      const removedIds = [];
-      if (window.AppHistory) AppHistory.checkpoint('監視解除と誤登録シナリオの削除');
-      appState.scenarios = (appState.scenarios || []).filter(sc => {
-        const drop = isMisregisteredCategory(sc) || isEmptyMisregistered(sc) || (isFromWatch(sc) && isUnedited(sc));
-        if (drop && sc && sc.id) {
-          removedIds.push(sc.id);
-          (appState.deletedScenarios = appState.deletedScenarios || {})[sc.id] = nowTs();
-          return false;
-        }
-        return true;
-      });
-      if (removedIds.length) {
-        if (removedIds.includes(currentScenarioId)) currentScenarioId = null;
-        dbSig = ''; dbLimit = DB_CHUNK_SIZE;
-        saveState();
-        populateScenarioDBSelect();
-        renderDBView();
-        if (typeof cleanupUnusedImages === 'function') cleanupUnusedImages();
-        if (window.CCF && CCF.S && CCF.S.ready) { try { CCF.buildProjectSelect(); } catch (_) {} }
+      const toDelete = (appState.scenarios || []).filter(sc => isMisregisteredCategory(sc) || isEmptyMisregistered(sc) || (isFromWatch(sc) && isUnedited(sc)));
+      const delIds = toDelete.filter(sc => sc && sc.id).map(sc => String(sc.id));
+      if (delIds.length && typeof window.ensureScenariosHydratedBatch === 'function') {
+        await window.ensureScenariosHydratedBatch(delIds, { chunkSize: 20 });
       }
+      const removedIds = [];
+      await runHistoryAndSaveBatch('監視解除と誤登録シナリオの削除', delIds, async () => {
+        const delSet = new Set(delIds);
+        appState.scenarios = (appState.scenarios || []).filter(sc => {
+          const drop = sc && sc.id && delSet.has(String(sc.id));
+          if (drop) {
+            removedIds.push(sc.id);
+            (appState.deletedScenarios = appState.deletedScenarios || {})[sc.id] = nowTs();
+            if (typeof window.markScenarioDeleted === 'function') window.markScenarioDeleted(sc.id);
+            return false;
+          }
+          return true;
+        });
+        if (removedIds.length) {
+          if (removedIds.includes(currentScenarioId)) currentScenarioId = null;
+          dbSig = '';
+          if (typeof window.bumpSidebarTagVersion === 'function') window.bumpSidebarTagVersion();
+          saveState();
+          populateScenarioDBSelect();
+          renderDBView();
+          if (typeof cleanupUnusedImages === 'function') cleanupUnusedImages();
+          if (window.CCF && CCF.S && CCF.S.ready) { try { CCF.buildProjectSelect(); } catch (_) {} }
+        }
+      });
       updateScnWatchButtonTitle();
       toast(`🧹 監視を解除し、誤登録・未編集シナリオ ${removedIds.length}件を削除しました`);
       return;
@@ -2317,19 +2949,21 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
           updateScnWatchButtonTitle();
           if (!handle && picked.files && picked.files.length) {
             toast('🔄 フォルダを同期しています…');
-            if (window.AppHistory) AppHistory.checkpoint('フォルダ同期');
-            const stats = await importFolderFilesWebFallback(picked.files, { isWatchRoot: true });
-            finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+            await runHistoryAndSaveBatch('フォルダ同期', null, async () => {
+              const stats = await importFolderFilesWebFallback(picked.files, { isWatchRoot: true });
+              finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+            }, { skipDetailEdited: true });
             return;
           }
         }
         if (handle) {
           updateScnWatchButtonTitle();
           toast('🔄 シナリオ監視フォルダを同期しています…');
-          if (window.AppHistory) AppHistory.checkpoint('シナリオ監視フォルダ同期');
-          const files = await WebBridge.walkDirHandle(handle, handle.name);
-          const stats = await importFolderFilesWebFallback(files, { isWatchRoot: true });
-          finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+          await runHistoryAndSaveBatch('シナリオ監視フォルダ同期', null, async () => {
+            const files = await WebBridge.walkDirHandle(handle, handle.name);
+            const stats = await importFolderFilesWebFallback(files, { isWatchRoot: true });
+            finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+          }, { skipDetailEdited: true });
           return;
         }
       }
@@ -2341,9 +2975,10 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       else if (typeof appState !== 'undefined' && appState) { appState.watchFolders = Object.assign({}, appState.watchFolders, { scenarioRoot: rName }); saveState(true); }
       updateScnWatchButtonTitle();
       toast('🔄 フォルダを同期しています…');
-      if (window.AppHistory) AppHistory.checkpoint('フォルダ同期');
-      const stats = await importFolderFilesWebFallback(picked.files, { isWatchRoot: true });
-      finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+      await runHistoryAndSaveBatch('フォルダ同期', null, async () => {
+        const stats = await importFolderFilesWebFallback(picked.files, { isWatchRoot: true });
+        finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+      }, { skipDetailEdited: true });
       return;
     }
     let root = getScenarioWatchRoot();
@@ -2353,11 +2988,12 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       root = picked;
     }
     toast('🔄 シナリオ監視フォルダを同期しています…');
-    if (window.AppHistory) AppHistory.checkpoint('シナリオ監視フォルダ同期');
-    const stats = await importFolderRootElectron(root, { isWatchRoot: true });
-    if (window.CCF && CCF.library && typeof CCF.library.markSelfSave === 'function') CCF.library.markSelfSave(2500);
-    updateScnWatchButtonTitle();
-    finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+    await runHistoryAndSaveBatch('シナリオ監視フォルダ同期', null, async () => {
+      const stats = await importFolderRootElectron(root, { isWatchRoot: true });
+      if (window.CCF && CCF.library && typeof CCF.library.markSelfSave === 'function') CCF.library.markSelfSave(2500);
+      updateScnWatchButtonTitle();
+      finishLibraryImport(stats, '監視フォルダ同期完了', { isWatchSync: true });
+    }, { skipDetailEdited: true });
     if (window.CCF && CCF.S && CCF.S.ready) {
       try { CCF.buildProjectSelect(); } catch (_) {}
       if (CCF.library && CCF.S.view === 'assets') CCF.library.render();
@@ -2392,19 +3028,21 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       if (!IS_ELECTRON && window.WebBridge) {
         const picked = await WebBridge.pickDirectory({});
         if (!picked || !picked.files || !picked.files.length) return;
-        if (window.AppHistory) AppHistory.checkpoint('フォルダからシナリオ登録');
-        const stats = await importFolderFilesWebFallback(picked.files, { isWatchRoot: false });
-        finishLibraryImport(stats, 'フォルダ登録完了');
+        await runHistoryAndSaveBatch('フォルダからシナリオ登録', null, async () => {
+          const stats = await importFolderFilesWebFallback(picked.files, { isWatchRoot: false });
+          finishLibraryImport(stats, 'フォルダ登録完了');
+        }, { skipDetailEdited: true });
         return;
       }
       const inp = ensureHiddenInput('libPickFolderInput', { webkitdirectory: true, multiple: true });
       inp.value = '';
       inp.onchange = async () => {
         if (!inp.files || !inp.files.length) return;
-        if (window.AppHistory) AppHistory.checkpoint('フォルダからシナリオ登録');
-        const root = resolveRootFromFileList(inp.files);
-        const stats = (IS_ELECTRON && root) ? await importFolderRootElectron(root, { isWatchRoot: false }) : await importFolderFilesWebFallback(inp.files, { isWatchRoot: false });
-        finishLibraryImport(stats, 'フォルダ登録完了');
+        await runHistoryAndSaveBatch('フォルダからシナリオ登録', null, async () => {
+          const root = resolveRootFromFileList(inp.files);
+          const stats = (IS_ELECTRON && root) ? await importFolderRootElectron(root, { isWatchRoot: false }) : await importFolderFilesWebFallback(inp.files, { isWatchRoot: false });
+          finishLibraryImport(stats, 'フォルダ登録完了');
+        }, { skipDetailEdited: true });
       };
       inp.click();
     } else if (act === 'pick-files') {
@@ -2413,24 +3051,27 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       inp.onchange = async () => {
         const files = Array.from(inp.files || []).filter(f => isDocFile(f.name));
         if (!files.length) return toast('PDF・ZIP・TXT・HTMLファイルを選択してください');
-        if (window.AppHistory) AppHistory.checkpoint('ファイルからシナリオ登録');
         if (!IS_ELECTRON && window.CCF && CCF.dnd && CCF.dnd.handleBrowserFiles) {
-          await CCF.dnd.handleBrowserFiles(files, { ctx: 'home' });
+          await runHistoryAndSaveBatch('ファイルからシナリオ登録', null, async () => {
+            await CCF.dnd.handleBrowserFiles(files, { ctx: 'home' });
+          }, { skipDetailEdited: true });
           return;
         }
         const stats = { added: 0, updated: 0, touchedIds: [] };
         if (typeof window.beginSuppressDetailEdited === 'function') window.beginSuppressDetailEdited();
         try {
-          for (const f of files) {
-            const fp = typeof filePathOf === 'function' ? filePathOf(f) : (f.path || '');
-            const res = await upsertScenarioFromFilePath(fp, f.name, f);
-            if (res.id) stats.touchedIds.push(res.id);
-            if (res.isNew) stats.added++; else if (res.changed) stats.updated++;
-          }
+          await runHistoryAndSaveBatch('ファイルからシナリオ登録', null, async () => {
+            for (const f of files) {
+              const fp = typeof filePathOf === 'function' ? filePathOf(f) : (f.path || '');
+              const res = await upsertScenarioFromFilePath(fp, f.name, f);
+              if (res.id) stats.touchedIds.push(res.id);
+              if (res.isNew) stats.added++; else if (res.changed) stats.updated++;
+            }
+            finishLibraryImport(stats, 'ファイル登録完了');
+          }, { skipDetailEdited: true });
         } finally {
           if (typeof window.endSuppressDetailEdited === 'function') window.endSuppressDetailEdited();
         }
-        finishLibraryImport(stats, 'ファイル登録完了');
       };
       inp.click();
     }
@@ -2443,31 +3084,89 @@ const sbAcc = { sys: false, ppl: false, time: false, etc: false };   // 初期�
 let sbShowZero = false;   // 0件のタグを表示するか
 const sbGroupOf = (t, sysSet) => tagGroupOf(t, sysSet);
 function sbPplRank(t) { return t === 'ソロ' ? 0 : t === 'タイマン' ? 1 : 1 + (parseInt(t, 10) || 99); }
-function renderSidebarTags() {
-  const box = shEl('sbTags'); if (!box) return;
-  const counts = new Map(), sysSet = (typeof rawSystemKeys === 'function') ? rawSystemKeys() : new Set();
-  const timeBuckets = (typeof PLAY_TIME_BUCKETS !== 'undefined' && Array.isArray(PLAY_TIME_BUCKETS)) ? PLAY_TIME_BUCKETS : [];
-  const timeCounts = new Map(timeBuckets.map(b => [b.id, 0]));
-  appState.scenarios.forEach(sc => {
-    (sc.tags || []).forEach(t => counts.set(t, (counts.get(t) || 0) + 1));
-    (sc.autoSystemTags || []).forEach(t => sysSet.add(t));
-    if (typeof getScenarioPlayTimeBucketId === 'function') {
-      const bid = getScenarioPlayTimeBucketId(sc);
-      if (bid && timeCounts.has(bid)) timeCounts.set(bid, timeCounts.get(bid) + 1);
+let sidebarTagVersion = 0;
+window.bumpSidebarTagVersion = function () { sidebarTagVersion++; };
+let _sbAggCache = { key: '', sysSet: null, timeCounts: null, baseGroups: null };
+let _sbLastDomKey = '', _sbLastBoxHtml = null, _sbLastBarHtml = null, _sbLastSelHtml = null;
+
+function _sbMetaConfigSig() {
+  const presets = Array.isArray(appState.tagPresets) ? appState.tagPresets : (Array.isArray(DEFAULT_TAG_PRESETS) ? DEFAULT_TAG_PRESETS : []);
+  const custom = Array.isArray(appState.customTags) ? appState.customTags : [];
+  const chs = Array.isArray(appState.channels) ? appState.channels : [];
+  let chSig = '';
+  for (let i = 0; i < chs.length; i++) {
+    const tags = chs[i] && chs[i].tags;
+    if (Array.isArray(tags)) {
+      for (let j = 0; j < tags.length; j++) {
+        if (tags[j] && tags[j].name) chSig += tags[j].name + '\x1f';
+      }
     }
-  });
-  const groups = { sys: new Map(), ppl: new Map(), etc: new Map() };
-  counts.forEach((n, t) => groups[tagGroupOf(t, sysSet)].set(t, n));
-  const seenKeys = new Set([...counts.keys()].map(t => typeof tagKey === 'function' ? tagKey(t) : t));
-  const addZero = (g, t) => {
-    const k = typeof tagKey === 'function' ? tagKey(t) : t;
-    if (k && !seenKeys.has(k) && !groups[g].has(t)) { seenKeys.add(k); groups[g].set(t, 0); }
+  }
+  return presets.join('\x1f') + '\x1e' + custom.join('\x1f') + '\x1e' + chSig;
+}
+
+function renderSidebarTags(opts) {
+  const box = shEl('sbTags'); if (!box) return;
+  if (!(opts && opts.reuseAgg)) {
+    sidebarTagVersion++;
+  }
+  const scenarios = Array.isArray(appState.scenarios) ? appState.scenarios : [];
+  const timeBuckets = (typeof PLAY_TIME_BUCKETS !== 'undefined' && Array.isArray(PLAY_TIME_BUCKETS)) ? PLAY_TIME_BUCKETS : [];
+  const aggKey = `${scenarios.length}|${sidebarTagVersion}|${_sbMetaConfigSig()}`;
+  const selTagKey = [...dbTagSel].sort().join('\x1f');
+  const selTimeKey = [...dbTimeSel].sort().join('\x1f');
+  const accKey = `${sbAcc.sys ? 1 : 0}${sbAcc.ppl ? 1 : 0}${sbAcc.time ? 1 : 0}${sbAcc.etc ? 1 : 0}`;
+  const domKey = `${aggKey}\x1c${selTagKey}\x1c${selTimeKey}\x1c${sbShowZero ? 1 : 0}\x1c${accKey}`;
+  if (domKey === _sbLastDomKey && box.childElementCount > 0) return;
+
+  let sysSet, timeCounts, baseGroups;
+  if (_sbAggCache.key === aggKey && _sbAggCache.baseGroups) {
+    sysSet = _sbAggCache.sysSet;
+    timeCounts = _sbAggCache.timeCounts;
+    baseGroups = _sbAggCache.baseGroups;
+  } else {
+    const counts = new Map();
+    sysSet = (typeof rawSystemKeys === 'function') ? rawSystemKeys() : new Set();
+    timeCounts = new Map(timeBuckets.map(b => [b.id, 0]));
+    for (let i = 0; i < scenarios.length; i++) {
+      const sc = scenarios[i];
+      if (!sc) continue;
+      const tags = sc.tags;
+      if (Array.isArray(tags)) {
+        for (let j = 0; j < tags.length; j++) {
+          const t = tags[j];
+          counts.set(t, (counts.get(t) || 0) + 1);
+        }
+      }
+      const autoSys = sc.autoSystemTags;
+      if (Array.isArray(autoSys)) {
+        for (let j = 0; j < autoSys.length; j++) sysSet.add(autoSys[j]);
+      }
+      if (typeof getScenarioPlayTimeBucketId === 'function') {
+        const bid = getScenarioPlayTimeBucketId(sc);
+        if (bid && timeCounts.has(bid)) timeCounts.set(bid, timeCounts.get(bid) + 1);
+      }
+    }
+    baseGroups = { sys: new Map(), ppl: new Map(), etc: new Map() };
+    counts.forEach((n, t) => baseGroups[tagGroupOf(t, sysSet)].set(t, n));
+    const seenKeys = new Set([...counts.keys()].map(t => typeof tagKey === 'function' ? tagKey(t) : t));
+    const addZero = (g, t) => {
+      const k = typeof tagKey === 'function' ? tagKey(t) : t;
+      if (k && !seenKeys.has(k) && !baseGroups[g].has(t)) { seenKeys.add(k); baseGroups[g].set(t, 0); }
+    };
+    (Array.isArray(appState.tagPresets) ? appState.tagPresets : (Array.isArray(DEFAULT_TAG_PRESETS) ? DEFAULT_TAG_PRESETS : [])).forEach(t => {
+      if (t) addZero(tagGroupOf(t, sysSet), t);
+    });
+    (appState.channels || []).forEach(c => (c.tags || []).forEach(x => { if (x && x.name) addZero(tagGroupOf(x.name, sysSet), x.name); }));
+    (Array.isArray(appState.customTags) ? appState.customTags : []).forEach(t => { if (t) addZero(tagGroupOf(t, sysSet), t); });
+    _sbAggCache = { key: aggKey, sysSet, timeCounts, baseGroups };
+  }
+
+  const groups = {
+    sys: new Map(baseGroups.sys),
+    ppl: new Map(baseGroups.ppl),
+    etc: new Map(baseGroups.etc)
   };
-  (Array.isArray(appState.tagPresets) ? appState.tagPresets : (Array.isArray(DEFAULT_TAG_PRESETS) ? DEFAULT_TAG_PRESETS : [])).forEach(t => {
-    if (t) addZero(tagGroupOf(t, sysSet), t);
-  });
-  (appState.channels || []).forEach(c => (c.tags || []).forEach(x => { if (x && x.name) addZero(tagGroupOf(x.name, sysSet), x.name); }));
-  (Array.isArray(appState.customTags) ? appState.customTags : []).forEach(t => { if (t) addZero(tagGroupOf(t, sysSet), t); });
   dbTagSel.forEach(t => { const g = tagGroupOf(t, sysSet); if (!groups[g].has(t)) groups[g].set(t, 0); });   // 選択中のタグは0件でも必ず出す
   const chip = (t, n) => { const on = dbTagSel.has(t); return `<button type="button" class="sb-tag${on ? ' on' : ''}${n ? '' : ' zero'}" data-sbtag="${escapeHTML(t)}" aria-pressed="${on}">${on ? '✓ ' : ''}${escapeHTML(t)} <span>${n}</span></button>`; };
   const renderTimeAccordion = () => {
@@ -2493,53 +3192,137 @@ function renderSidebarTags() {
       + `<div class="sb-acc-body">${items.map(([t, n]) => chip(t, n)).join('') || '<span class="sb-acc-empty">該当するタグはまだありません</span>'}</div></div>`;
   });
   html += `<button type="button" class="sb-zero" data-sbzero="1">${sbShowZero ? '－ 0件のタグを隠す' : '＋ 0件のタグも表示'}${!sbShowZero && hiddenZero ? ` (${hiddenZero})` : ''}</button>`;
-  box.innerHTML = html;
+  if (html !== _sbLastBoxHtml) {
+    box.innerHTML = html;
+    _sbLastBoxHtml = html;
+  }
   const selTimes = timeBuckets.filter(b => dbTimeSel.has(b.id));
   const hasSel = dbTagSel.size > 0 || selTimes.length > 0;
   // スクロール枠の外：選択中フィルタバー（個別解除チップ＋すべて解除）
   const bar = shEl('sbSelBar');
   if (bar) {
-    if (hasSel) {
-      bar.style.display = '';
-      bar.innerHTML = [...dbTagSel].map(t => `<button type="button" class="sb-tag on" data-sbtag="${escapeHTML(t)}" title="クリックでこのタグだけ解除">✓ ${escapeHTML(t)} ✕</button>`).join('')
+    const nextBarHtml = hasSel
+      ? ([...dbTagSel].map(t => `<button type="button" class="sb-tag on" data-sbtag="${escapeHTML(t)}" title="クリックでこのタグだけ解除">✓ ${escapeHTML(t)} ✕</button>`).join('')
         + selTimes.map(b => `<button type="button" class="sb-tag on" data-sbtime="${escapeHTML(b.id)}" title="クリックでこの時間区分だけ解除">✓ ⏱️ ${escapeHTML(b.label)} ✕</button>`).join('')
-        + '<button type="button" class="sb-clear-all" data-sbtag-clear="1">すべて解除</button>';
-    } else { bar.style.display = 'none'; bar.innerHTML = ''; }
+        + '<button type="button" class="sb-clear-all" data-sbtag-clear="1">すべて解除</button>')
+      : '';
+    if (nextBarHtml !== _sbLastBarHtml) {
+      bar.style.display = hasSel ? '' : 'none';
+      bar.innerHTML = nextBarHtml;
+      _sbLastBarHtml = nextBarHtml;
+    }
   }
   // ホーム画面の件数表示横：選択中タグチップ＋タグ解除
   const st = shEl('dbSelTags');
-  if (st) st.innerHTML = hasSel ? [...dbTagSel].map(t => `<button type="button" class="sb-tag on" data-sbtag="${escapeHTML(t)}" title="クリックで解除">✓ ${escapeHTML(t)}</button>`).join('')
-    + selTimes.map(b => `<button type="button" class="sb-tag on" data-sbtime="${escapeHTML(b.id)}" title="クリックで解除">✓ ⏱️ ${escapeHTML(b.label)} ✕</button>`).join('')
-    + '<button type="button" class="sb-clear-all" data-sbtag-clear="1">タグ解除</button>' : '';
+  if (st) {
+    const nextSelHtml = hasSel ? [...dbTagSel].map(t => `<button type="button" class="sb-tag on" data-sbtag="${escapeHTML(t)}" title="クリックで解除">✓ ${escapeHTML(t)}</button>`).join('')
+      + selTimes.map(b => `<button type="button" class="sb-tag on" data-sbtime="${escapeHTML(b.id)}" title="クリックで解除">✓ ⏱️ ${escapeHTML(b.label)} ✕</button>`).join('')
+      + '<button type="button" class="sb-clear-all" data-sbtag-clear="1">タグ解除</button>' : '';
+    if (nextSelHtml !== _sbLastSelHtml) {
+      st.innerHTML = nextSelHtml;
+      _sbLastSelHtml = nextSelHtml;
+    }
+  }
+  _sbLastDomKey = domKey;
 }
 function activateScenario(id) { if (appState.scenarios.some(s => s.id === id)) openScenarioDetail(id); }   // ホームのカード・一覧のクリック：まず「📋 シナリオ詳細モーダル」を開く
 function loadAndGo(id, after) {   // そのシナリオを読み込んでから after を実行（作業中の未保存内容があれば確認）
   const unsaved = !currentScenarioId && (shEl('title').value.trim() || (blockOrder.some(b => b.type !== 'split' && b.val && String(b.val).trim())));
-  const go = () => { loadScenarioFromDB(id); after(); };
-  if (unsaved) appConfirm('作業中の内容（シナリオに保存されていません）が、選んだシナリオの内容で置き換わります。\n続けますか？', { okText: '置き換えて開く', danger: true }).then(ok => { if (ok) go(); }); else go();
+  const go = async () => {
+    if (typeof window.ensureScenarioHydrated === 'function') await window.ensureScenarioHydrated(id);
+    await loadScenarioFromDB(id);
+    after();
+  };
+  if (unsaved) appConfirm('作業中の内容（シナリオに保存されていません）が、選んだシナリオの内容で置き換わります。\n続けますか？', { okText: '置き換えて開く', danger: true }).then(ok => { if (ok) void go(); }); else void go();
 }
 function goEditScenario(id) {   // 📝 編集：そのシナリオを選択して、投稿・編集画面へ（旧 activateScenario）
   const sc = appState.scenarios.find(s => s.id === id); if (!sc) return;
   const unsaved = !currentScenarioId && (shEl('title').value.trim() || (blockOrder.some(b => b.type !== 'split' && b.val && String(b.val).trim())));
-  const go = () => { loadScenarioFromDB(id); switchTab('postTab'); };
-  if (unsaved) appConfirm('作業中の内容（シナリオに保存されていません）が、選んだシナリオの内容で置き換わります。\n続けますか？', { okText: '置き換えて開く', danger: true }).then(ok => { if (ok) go(); }); else go();
+  const go = async () => {
+    if (typeof window.ensureScenarioHydrated === 'function') await window.ensureScenarioHydrated(id);
+    await loadScenarioFromDB(id);
+    switchTab('postTab');
+  };
+  if (unsaved) appConfirm('作業中の内容（シナリオに保存されていません）が、選んだシナリオの内容で置き換わります。\n続けますか？', { okText: '置き換えて開く', danger: true }).then(ok => { if (ok) void go(); }); else void go();
 }
 (function () {
-  let sbComposing = false;
-  document.addEventListener('compositionstart', e => { if (e.target && e.target.id === 'sbSearch') sbComposing = true; });
+  let sbComposing = false, dbComposing = false;
+  const updateSearchClearButtons = () => {
+    ['dbSearchInput', 'sbSearch'].forEach(id => {
+      const inp = shEl(id);
+      const btn = document.querySelector(`[data-clear-search="${id}"]`);
+      if (btn) btn.hidden = !(inp && inp.value.length > 0);
+    });
+  };
+  const syncSearchValue = (fromId, val) => {
+    const targetId = fromId === 'sbSearch' ? 'dbSearchInput' : 'sbSearch';
+    const target = shEl(targetId);
+    if (target && target.value !== val) target.value = val;
+    updateSearchClearButtons();
+  };
+  const clearAllSearchInputs = focusId => {
+    const dbInp = shEl('dbSearchInput');
+    const sbInp = shEl('sbSearch');
+    if (dbInp) dbInp.value = '';
+    if (sbInp) sbInp.value = '';
+    updateSearchClearButtons();
+    renderDBView();
+    const target = focusId ? shEl(focusId) : null;
+    if (target && typeof target.focus === 'function') target.focus();
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', updateSearchClearButtons);
+  else updateSearchClearButtons();
+
+  document.addEventListener('compositionstart', e => {
+    if (!e.target) return;
+    if (e.target.id === 'sbSearch') sbComposing = true;
+    else if (e.target.id === 'dbSearchInput') dbComposing = true;
+  });
   document.addEventListener('compositionend', e => {
-    if (!e.target || e.target.id !== 'sbSearch') return;
-    sbComposing = false;
-    const s = shEl('dbSearchInput'); if (!s) return; s.value = e.target.value;
-    switchTab('databaseTab'); renderDBView();
+    if (!e.target) return;
+    if (e.target.id === 'sbSearch') {
+      sbComposing = false;
+      syncSearchValue('sbSearch', e.target.value);
+      switchTab('databaseTab'); renderDBView();
+    } else if (e.target.id === 'dbSearchInput') {
+      dbComposing = false;
+      syncSearchValue('dbSearchInput', e.target.value);
+    }
   });
   document.addEventListener('input', e => {
-    if (!e.target || e.target.id !== 'sbSearch') return;
-    if (sbComposing || e.isComposing) return;
-    const s = shEl('dbSearchInput'); if (!s) return; s.value = e.target.value;
-    switchTab('databaseTab'); renderDBView();
+    if (!e.target) return;
+    if (e.target.id === 'sbSearch') {
+      updateSearchClearButtons();
+      if (sbComposing || e.isComposing) return;
+      syncSearchValue('sbSearch', e.target.value);
+      switchTab('databaseTab'); renderDBView();
+    } else if (e.target.id === 'dbSearchInput') {
+      updateSearchClearButtons();
+      if (dbComposing || e.isComposing) return;
+      syncSearchValue('dbSearchInput', e.target.value);
+    }
+  });
+  document.addEventListener('search', e => {
+    if (e.target && e.target.id === 'sbSearch') {
+      syncSearchValue('sbSearch', e.target.value);
+      renderDBView();
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (!e.target) return;
+    if ((e.target.id === 'dbSearchInput' || e.target.id === 'sbSearch') && e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      clearAllSearchInputs(e.target.id);
+    }
   });
   document.addEventListener('click', e => {
+    const clearBtn = e.target.closest && e.target.closest('[data-clear-search]');
+    if (clearBtn) {
+      e.preventDefault();
+      clearAllSearchInputs(clearBtn.dataset.clearSearch || 'dbSearchInput');
+      return;
+    }
     const authorBtn = e.target.closest && e.target.closest('[data-act="search-author"]');
     if (!authorBtn) return;
     e.preventDefault();
@@ -2550,18 +3333,86 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     const sbInp = shEl('sbSearch');
     if (dbInp) dbInp.value = author;
     if (sbInp) sbInp.value = author;
+    updateSearchClearButtons();
     renderDBView();
   }, true);
   document.addEventListener('click', e => {
     const ah = e.target.closest && e.target.closest('[data-sbacc]');   // アコーディオン見出し：開閉だけ行う（絞り込みは変えない）
-    if (ah) { const g = ah.dataset.sbacc; sbAcc[g] = !sbAcc[g]; renderSidebarTags(); return; }
-    if (e.target.closest && e.target.closest('[data-sbzero]')) { sbShowZero = !sbShowZero; renderSidebarTags(); return; }
+    if (ah) { const g = ah.dataset.sbacc; sbAcc[g] = !sbAcc[g]; renderSidebarTags({ reuseAgg: true }); return; }
+    if (e.target.closest && e.target.closest('[data-sbzero]')) { sbShowZero = !sbShowZero; renderSidebarTags({ reuseAgg: true }); return; }
     const t = e.target.closest && e.target.closest('[data-sbtag],[data-sbtime],[data-sbtag-clear]'); if (!t) return;
     if (t.dataset.sbtagClear) { dbTagSel.clear(); dbTimeSel.clear(); }
     else if (t.dataset.sbtime) { const bid = t.dataset.sbtime; if (dbTimeSel.has(bid)) dbTimeSel.delete(bid); else dbTimeSel.add(bid); }
     else { const k = t.dataset.sbtag; if (dbTagSel.has(k)) dbTagSel.delete(k); else dbTagSel.add(k); }
     switchTab('databaseTab'); renderDBView();
   });
+
+  // ---- 秘匿HO DMプレビューのデバウンス＆アクティブタブ限定生成ラッパー ----
+  let _hoPvTimer = null, _hoPvDirty = false, _inApplyHoView = false;
+  const isPostPreviewVisible = () => {
+    const bodyTab = document.body ? document.body.dataset.activeTab : '';
+    const postTab = document.getElementById('postTab');
+    const tabActive = bodyTab === 'postTab' || !!(postTab && postTab.classList.contains('active'));
+    if (!tabActive) return false;
+    const panel = document.getElementById('previewAccPanel');
+    if (panel && panel.classList.contains('is-collapsed')) return false;
+    return true;
+  };
+  if (typeof renderHoPreview === 'function') {
+    const _origRenderHoPreview = renderHoPreview;
+    renderHoPreview = function (opts) {
+      const immediate = _inApplyHoView || !!(opts && opts.immediate);
+      if (typeof activeHO === 'undefined' || activeHO < 0 || !isPostPreviewVisible()) {
+        _hoPvDirty = true;
+        if (_hoPvTimer) { clearTimeout(_hoPvTimer); _hoPvTimer = null; }
+        return;
+      }
+      if (immediate) {
+        if (_hoPvTimer) { clearTimeout(_hoPvTimer); _hoPvTimer = null; }
+        _hoPvDirty = false;
+        _origRenderHoPreview();
+        return;
+      }
+      if (window.__postFormComposing) {
+        _hoPvDirty = true;
+        return;
+      }
+      if (_hoPvTimer) clearTimeout(_hoPvTimer);
+      _hoPvTimer = setTimeout(() => {
+        _hoPvTimer = null;
+        if (typeof activeHO === 'undefined' || activeHO < 0 || !isPostPreviewVisible()) {
+          _hoPvDirty = true;
+          return;
+        }
+        _hoPvDirty = false;
+        _origRenderHoPreview();
+      }, 150);
+    };
+  }
+  if (typeof applyHoView === 'function') {
+    const _origApplyHoView = applyHoView;
+    applyHoView = function () {
+      _inApplyHoView = true;
+      try {
+        _origApplyHoView();
+      } finally {
+        _inApplyHoView = false;
+      }
+      if ((typeof activeHO === 'undefined' || activeHO < 0) && isPostPreviewVisible()) {
+        if (typeof window.flushPublicPreviewIfDirty === 'function') window.flushPublicPreviewIfDirty();
+      }
+    };
+  }
+  window.flushActivePostPreview = function () {
+    if (!isPostPreviewVisible()) return;
+    if (typeof activeHO !== 'undefined' && activeHO >= 0) {
+      if (typeof renderHoPreview === 'function') renderHoPreview({ immediate: true });
+    } else if (typeof window.flushPublicPreviewIfDirty === 'function') {
+      window.flushPublicPreviewIfDirty();
+    } else if (typeof renderPreviewNow === 'function') {
+      renderPreviewNow({ force: true });
+    }
+  };
 })();
 
 // ======================================================================
@@ -2572,11 +3423,22 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
   const AUTO_RECORD_DEBOUNCE_MS = 1200;
   const undoStack = [];
   const redoStack = [];
-  let baseline = null;
+  const baselineScenarios = new Map(); // sid -> { snap, json, sig, hydrated }
+  let baselineOrder = [];
+  let baselineGlobalJson = '';
+  let baselineGlobalSig = '';
+  let baselineUi = null;
+  let baselineReady = false;
+
   let restoring = false;
   let explicitDepth = 0;
+  let txDepth = 0;
+  let pendingTx = null;
+  let pendingCheckpoint = null;
+  let pendingCheckpointTimer = null;
   let autoRecordTimer = null;
   let pendingAutoLabel = '';
+  const touchedSinceBaseline = new Set();
 
   function isHistorySyncActive() {
     try {
@@ -2589,10 +3451,44 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     return false;
   }
 
-  function serializeAppStateForHistory(o) {
+  function shortHash(s) {
+    const str = String(s || '');
+    if (typeof hashStr === 'function') return hashStr(str);
+    return str.length.toString(36) + ':' + str.slice(0, 32);
+  }
+
+  function cloneScenarioSnap(sc) {
+    if (!sc || typeof sc !== 'object') return null;
+    if (typeof window.cloneScenarioForHistory === 'function') {
+      return window.cloneScenarioForHistory(sc);
+    }
     const toRef = typeof urlToRef === 'function' ? urlToRef : null;
-    return JSON.stringify(o, (k, v) => {
-      if (k === 'docTexts' || k === 'assetCatalog') return undefined;
+    const json = JSON.stringify(sc, (k, v) => {
+      if (k === 'docTexts' || k === 'assetCatalog' || k === '_detailHydrated' || k === '_preserveStoredDetail') return undefined;
+      if (toRef && typeof v === 'string' && (v.startsWith('blob:') || (v.startsWith('data:image/') && v.length >= 5000))) {
+        return toRef(v);
+      }
+      return v;
+    });
+    const out = json ? JSON.parse(json) : {};
+    out._detailHydrated = sc._detailHydrated !== false;
+    return out;
+  }
+
+  function makeScenarioRec(sc) {
+    const snap = cloneScenarioSnap(sc);
+    if (!snap) return null;
+    const json = JSON.stringify(snap);
+    return { snap, json, sig: shortHash(json), hydrated: snap._detailHydrated !== false };
+  }
+
+  function captureGlobalJson() {
+    if (typeof appState === 'undefined' || !appState) return '{}';
+    const toRef = typeof urlToRef === 'function' ? urlToRef : null;
+    const shallow = Object.assign({}, appState);
+    delete shallow.scenarios;
+    return JSON.stringify(shallow, (k, v) => {
+      if (k === 'assetCatalog') return undefined;
       if (toRef && typeof v === 'string' && (k !== 'botAvatarData' || (v.startsWith('data:image/') && v.length >= 5000))) {
         return toRef(v);
       }
@@ -2600,16 +3496,9 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     });
   }
 
-  function shortHash(s) {
-    const str = String(s || '');
-    if (typeof hashStr === 'function') return hashStr(str);
-    return str.length.toString(36) + ':' + str.slice(0, 32);
-  }
-
-  function capture() {
+  function captureUi() {
     const ccf = window.CCF;
-    const snap = {
-      appStateJson: serializeAppStateForHistory(appState),
+    const ui = {
       blockOrderJson: typeof serializeState === 'function' && typeof blockOrder !== 'undefined' ? serializeState(blockOrder) : '[]',
       secretHOsJson: typeof serializeState === 'function' && typeof secretHOs !== 'undefined' ? serializeState(secretHOs) : '[]',
       currentScenarioId: typeof currentScenarioId !== 'undefined' ? currentScenarioId : null,
@@ -2619,33 +3508,224 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
       ccfView: ccf && ccf.S ? ccf.S.view : 'stocks',
       ccfUnlinkedJson: (ccf && ccf.S && ccf.S.key === '_default' && ccf.ccfReplacer) ? JSON.stringify(ccf.S.rooms || [], ccf.ccfReplacer) : null
     };
-    snap.sig = [
-      shortHash(snap.appStateJson),
-      shortHash(snap.blockOrderJson),
-      shortHash(snap.secretHOsJson),
-      String(snap.currentScenarioId || ''),
-      String(snap.ccfKey || ''),
-      String(snap.ccfRoomId || ''),
-      snap.ccfUnlinkedJson ? shortHash(snap.ccfUnlinkedJson) : ''
+    ui.sig = [
+      shortHash(ui.blockOrderJson),
+      shortHash(ui.secretHOsJson),
+      String(ui.currentScenarioId || ''),
+      String(ui.activeHO),
+      String(ui.ccfKey || ''),
+      String(ui.ccfRoomId || ''),
+      String(ui.ccfView || ''),
+      ui.ccfUnlinkedJson ? shortHash(ui.ccfUnlinkedJson) : ''
     ].join('|');
-    return snap;
+    return ui;
   }
 
-  function pushEntry(snap, label) {
-    if (!snap) return;
-    const top = undoStack[undoStack.length - 1];
-    if (top && top.snap.sig === snap.sig) return;
-    undoStack.push({ snap, label: label || '' });
+  function getScenarioIdOrder() {
+    const list = (typeof appState !== 'undefined' && appState && Array.isArray(appState.scenarios)) ? appState.scenarios : [];
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (s && s.id != null) out.push(String(s.id));
+    }
+    return out;
+  }
+
+  function syncScenarioBaseline(sid) {
+    if (restoring || !baselineReady || sid == null || sid === '') return;
+    const idStr = String(sid);
+    const list = (typeof appState !== 'undefined' && appState && Array.isArray(appState.scenarios)) ? appState.scenarios : [];
+    const sc = list.find(s => s && String(s.id) === idStr);
+    if (!sc) {
+      baselineScenarios.delete(idStr);
+    } else {
+      const rec = makeScenarioRec(sc);
+      if (rec) baselineScenarios.set(idStr, rec);
+    }
+  }
+
+  function syncBaseline(opts) {
+    if (restoring || typeof appState === 'undefined' || !appState) return;
+    try {
+      const forceFull = !!(opts && opts.forceFull) || !baselineReady;
+      const list = Array.isArray(appState.scenarios) ? appState.scenarios : [];
+      if (forceFull) {
+        baselineScenarios.clear();
+        const order = [];
+        for (let i = 0; i < list.length; i++) {
+          const sc = list[i];
+          if (!sc || sc.id == null) continue;
+          const sid = String(sc.id);
+          order.push(sid);
+          const rec = makeScenarioRec(sc);
+          if (rec) baselineScenarios.set(sid, rec);
+        }
+        baselineOrder = order;
+      } else {
+        const order = getScenarioIdOrder();
+        const curSet = new Set(order);
+        touchedSinceBaseline.forEach(sid => {
+          if (!curSet.has(sid)) {
+            baselineScenarios.delete(sid);
+          } else {
+            const sc = list.find(s => s && String(s.id) === sid);
+            if (sc) {
+              const rec = makeScenarioRec(sc);
+              if (rec) baselineScenarios.set(sid, rec);
+            }
+          }
+        });
+        order.forEach(sid => {
+          if (!baselineScenarios.has(sid)) {
+            const sc = list.find(s => s && String(s.id) === sid);
+            if (sc) {
+              const rec = makeScenarioRec(sc);
+              if (rec) baselineScenarios.set(sid, rec);
+            }
+          }
+        });
+        baselineOrder = order;
+      }
+      baselineGlobalJson = captureGlobalJson();
+      baselineGlobalSig = shortHash(baselineGlobalJson);
+      baselineUi = captureUi();
+      touchedSinceBaseline.clear();
+      baselineReady = true;
+    } catch (e) { if (typeof logSoft === 'function') logSoft('AppHistory.syncBaseline', e); }
+  }
+
+  function inferActiveScenarioIds(set) {
+    if (window.__openScenarioDetailId) set.add(String(window.__openScenarioDetailId));
+    if (window.CCF && CCF.S && CCF.S.key && CCF.S.key !== '_default') set.add(String(CCF.S.key));
+    if (typeof currentScenarioId !== 'undefined' && currentScenarioId) set.add(String(currentScenarioId));
+  }
+
+  function pushDiffEntry(entry) {
+    if (!entry) return;
+    undoStack.push(entry);
     if (undoStack.length > MAX_STEPS) undoStack.shift();
     redoStack.length = 0;
   }
 
-  function syncBaseline() {
-    if (restoring) return;
-    try { baseline = capture(); } catch (e) { if (typeof logSoft === 'function') logSoft('AppHistory.syncBaseline', e); }
+  function commitDiffEntry(label, candidateIds, preGlobalJson, preGlobalSig, preUi, preOrder) {
+    if (restoring || typeof appState === 'undefined' || !appState) return;
+    if (!baselineReady) { syncBaseline({ forceFull: true }); return; }
+
+    const list = Array.isArray(appState.scenarios) ? appState.scenarios : [];
+    const curIndexById = new Map();
+    const curOrder = [];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (!s || s.id == null) continue;
+      const sid = String(s.id);
+      curIndexById.set(sid, i);
+      curOrder.push(sid);
+    }
+
+    const checkIds = new Set();
+    if (candidateIds) candidateIds.forEach(id => { if (id != null && id !== '') checkIds.add(String(id)); });
+    touchedSinceBaseline.forEach(id => checkIds.add(id));
+    if (checkIds.size === 0) inferActiveScenarioIds(checkIds);
+
+    // 追加・削除されたシナリオIDをO(N)の軽量ID集合比較のみで自動検出
+    for (let i = 0; i < curOrder.length; i++) {
+      if (!baselineScenarios.has(curOrder[i])) checkIds.add(curOrder[i]);
+    }
+    baselineScenarios.forEach((_v, sid) => {
+      if (!curIndexById.has(sid)) checkIds.add(sid);
+    });
+
+    const preIdxMap = new Map();
+    for (let i = 0; i < preOrder.length; i++) preIdxMap.set(preOrder[i], i);
+
+    const changedEntries = [];
+    checkIds.forEach(sid => {
+      const prevRec = baselineScenarios.get(sid) || null;
+      const curIdx = curIndexById.has(sid) ? curIndexById.get(sid) : -1;
+      const curSc = curIdx >= 0 ? list[curIdx] : null;
+      const curRec = curSc ? makeScenarioRec(curSc) : null;
+      const prevJson = prevRec ? prevRec.json : '';
+      const curJson = curRec ? curRec.json : '';
+      if (prevJson === curJson) return;
+      changedEntries.push({
+        id: sid,
+        before: prevRec ? prevRec.snap : null,
+        after: curRec ? curRec.snap : null,
+        beforeIndex: preIdxMap.has(sid) ? preIdxMap.get(sid) : -1,
+        afterIndex: curIdx
+      });
+      if (curRec) baselineScenarios.set(sid, curRec);
+      else baselineScenarios.delete(sid);
+    });
+
+    const curGlobalJson = captureGlobalJson();
+    const curGlobalSig = shortHash(curGlobalJson);
+    const globalChanged = curGlobalSig !== preGlobalSig && curGlobalJson !== preGlobalJson;
+
+    const curUi = captureUi();
+    const uiChanged = !preUi || curUi.sig !== preUi.sig;
+
+    const orderChanged = curOrder.length !== preOrder.length || curOrder.some((id, idx) => id !== preOrder[idx]);
+
+    if (!changedEntries.length && !globalChanged && !uiChanged && !orderChanged) {
+      touchedSinceBaseline.clear();
+      return;
+    }
+
+    let entry;
+    if (changedEntries.length === 1 && !globalChanged && (!orderChanged || (changedEntries[0].before && changedEntries[0].after))) {
+      const ce = changedEntries[0];
+      entry = {
+        type: 'scenario',
+        id: ce.id,
+        before: ce.before,
+        after: ce.after,
+        beforeIndex: ce.beforeIndex,
+        afterIndex: ce.afterIndex,
+        uiBefore: uiChanged ? preUi : null,
+        uiAfter: uiChanged ? curUi : null,
+        label: label || ''
+      };
+    } else {
+      entry = {
+        type: 'batch_scenarios',
+        entries: changedEntries,
+        orderBefore: orderChanged ? preOrder.slice() : null,
+        orderAfter: orderChanged ? curOrder.slice() : null,
+        globalBefore: globalChanged ? JSON.parse(preGlobalJson) : null,
+        globalAfter: globalChanged ? JSON.parse(curGlobalJson) : null,
+        uiBefore: uiChanged ? preUi : null,
+        uiAfter: uiChanged ? curUi : null,
+        label: label || ''
+      };
+    }
+
+    pushDiffEntry(entry);
+    baselineOrder = curOrder;
+    baselineGlobalJson = curGlobalJson;
+    baselineGlobalSig = curGlobalSig;
+    baselineUi = curUi;
+    touchedSinceBaseline.clear();
   }
 
-  function checkpoint(label) {
+  function flushPendingCheckpoint() {
+    if (pendingCheckpointTimer) {
+      clearTimeout(pendingCheckpointTimer);
+      pendingCheckpointTimer = null;
+    }
+    if (!pendingCheckpoint) return;
+    const cp = pendingCheckpoint;
+    pendingCheckpoint = null;
+    commitDiffEntry(cp.label, cp.candidateIds, cp.preGlobalJson, cp.preGlobalSig, cp.preUi, cp.preOrder);
+  }
+
+  function addCandidateIds(set, opts) {
+    if (!opts) return;
+    if (opts.scenarioId != null && opts.scenarioId !== '') set.add(String(opts.scenarioId));
+    if (Array.isArray(opts.scenarioIds)) opts.scenarioIds.forEach(id => { if (id != null && id !== '') set.add(String(id)); });
+  }
+
+  function checkpoint(label, opts) {
     if (restoring) return;
     if (autoRecordTimer) {
       clearTimeout(autoRecordTimer);
@@ -2653,29 +3733,90 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
       pendingAutoLabel = '';
     }
     try {
-      const snap = capture();
-      pushEntry(snap, label || '');
+      if (!baselineReady) syncBaseline({ forceFull: true });
+      if (txDepth > 0 && pendingTx) {
+        addCandidateIds(pendingTx.candidateIds, opts);
+        if (!pendingTx.label && label) pendingTx.label = label;
+        return;
+      }
+      if (pendingCheckpoint) {
+        explicitDepth = Math.max(0, explicitDepth - 1);
+        flushPendingCheckpoint();
+      }
+      const candidateIds = new Set();
+      addCandidateIds(candidateIds, opts);
+      pendingCheckpoint = {
+        label: label || '',
+        candidateIds,
+        preGlobalJson: baselineGlobalJson,
+        preGlobalSig: baselineGlobalSig,
+        preUi: captureUi(),
+        preOrder: baselineOrder.slice()
+      };
       explicitDepth++;
-      setTimeout(() => { explicitDepth = Math.max(0, explicitDepth - 1); syncBaseline(); }, 0);
+      pendingCheckpointTimer = setTimeout(() => {
+        pendingCheckpointTimer = null;
+        explicitDepth = Math.max(0, explicitDepth - 1);
+        flushPendingCheckpoint();
+      }, 0);
     } catch (e) { if (typeof logSoft === 'function') logSoft('AppHistory.checkpoint', e); }
   }
 
-  function runAutoRecordNow(label) {
-    if (restoring || explicitDepth > 0) { if (!restoring) syncBaseline(); return; }
-    if (isHistorySyncActive()) return;
+  async function runTransaction(label, fn, opts) {
+    if (restoring) return await fn();
+    if (autoRecordTimer) {
+      clearTimeout(autoRecordTimer);
+      autoRecordTimer = null;
+      pendingAutoLabel = '';
+    }
+    if (!baselineReady) syncBaseline({ forceFull: true });
+    if (pendingCheckpoint) {
+      explicitDepth = Math.max(0, explicitDepth - 1);
+      flushPendingCheckpoint();
+    }
+    if (txDepth === 0) {
+      const candidateIds = new Set();
+      addCandidateIds(candidateIds, opts);
+      pendingTx = {
+        label: label || '',
+        candidateIds,
+        preGlobalJson: baselineGlobalJson,
+        preGlobalSig: baselineGlobalSig,
+        preUi: captureUi(),
+        preOrder: baselineOrder.slice()
+      };
+    } else if (pendingTx) {
+      addCandidateIds(pendingTx.candidateIds, opts);
+    }
+    txDepth++;
     try {
-      const cur = capture();
-      if (!baseline) { baseline = cur; return; }
-      if (cur.sig !== baseline.sig) {
-        pushEntry(baseline, label || '');
-        baseline = cur;
+      return await fn();
+    } finally {
+      txDepth = Math.max(0, txDepth - 1);
+      if (txDepth === 0 && pendingTx) {
+        const tx = pendingTx;
+        pendingTx = null;
+        try {
+          commitDiffEntry(tx.label, tx.candidateIds, tx.preGlobalJson, tx.preGlobalSig, tx.preUi, tx.preOrder);
+        } catch (e) { if (typeof logSoft === 'function') logSoft('AppHistory.runTransaction', e); }
       }
+    }
+  }
+
+  function runAutoRecordNow(label) {
+    if (restoring || explicitDepth > 0 || txDepth > 0) { if (!restoring) syncBaseline(); return; }
+    if (isHistorySyncActive()) return;
+    if (typeof window.isInSaveBatch === 'function' && window.isInSaveBatch()) return;
+    try {
+      if (!baselineReady) { syncBaseline({ forceFull: true }); return; }
+      commitDiffEntry(label || '', null, baselineGlobalJson, baselineGlobalSig, baselineUi, baselineOrder);
     } catch (e) { if (typeof logSoft === 'function') logSoft('AppHistory.autoRecord', e); }
   }
 
   function autoRecord(label) {
-    if (restoring || explicitDepth > 0) { if (!restoring) syncBaseline(); return; }
+    if (restoring || explicitDepth > 0 || txDepth > 0) return;
     if (isHistorySyncActive()) return;
+    if (typeof window.isInSaveBatch === 'function' && window.isInSaveBatch()) return;
     if (label) pendingAutoLabel = label;
     if (autoRecordTimer) clearTimeout(autoRecordTimer);
     autoRecordTimer = setTimeout(() => {
@@ -2686,17 +3827,26 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     }, AUTO_RECORD_DEBOUNCE_MS);
   }
 
-  async function applySnapshot(snap) {
+  async function applyDiffEntry(entry, direction) {
+    if (!entry) return;
     if (autoRecordTimer) {
       clearTimeout(autoRecordTimer);
       autoRecordTimer = null;
       pendingAutoLabel = '';
     }
+    if (pendingCheckpointTimer) {
+      clearTimeout(pendingCheckpointTimer);
+      pendingCheckpointTimer = null;
+      explicitDepth = Math.max(0, explicitDepth - 1);
+      pendingCheckpoint = null;
+    }
     restoring = true;
+    const isUndo = (direction === 'undo');
+    const touchedIds = [];
+    let globalChanged = false;
     try {
       const prevDocTextsById = new Map();
       const prevAssetCatalogById = new Map();
-      const prevTopAssetCatalog = (typeof appState !== 'undefined' && appState && appState.assetCatalog !== undefined) ? appState.assetCatalog : undefined;
       if (typeof appState !== 'undefined' && appState && Array.isArray(appState.scenarios)) {
         appState.scenarios.forEach(sc => {
           if (sc && sc.id) {
@@ -2706,53 +3856,135 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
           }
         });
       }
-      const nextApp = JSON.parse(snap.appStateJson);
-      if (nextApp && nextApp.assetCatalog === undefined && prevTopAssetCatalog !== undefined) {
-        nextApp.assetCatalog = prevTopAssetCatalog;
-      }
-      if (nextApp && Array.isArray(nextApp.scenarios) && (prevDocTextsById.size || prevAssetCatalogById.size)) {
-        nextApp.scenarios.forEach(sc => {
-          if (!sc || !sc.id) return;
-          const sid = String(sc.id);
-          if (sc.docTexts === undefined && prevDocTextsById.has(sid)) {
-            sc.docTexts = prevDocTextsById.get(sid);
-          }
-          if (sc.assetCatalog === undefined && prevAssetCatalogById.has(sid)) {
-            sc.assetCatalog = prevAssetCatalogById.get(sid);
-          }
-        });
-      }
-      if (typeof hydrateRefs === 'function') await hydrateRefs(nextApp);
-      else if (typeof replaceRefs === 'function') replaceRefs(nextApp);
-      appState = nextApp;
 
-      if (typeof blockOrder !== 'undefined') {
-        const nextBlocks = JSON.parse(snap.blockOrderJson);
-        if (typeof hydrateRefs === 'function') await hydrateRefs(nextBlocks);
-        else if (typeof replaceRefs === 'function') replaceRefs(nextBlocks);
-        blockOrder = nextBlocks;
-      }
-      if (typeof secretHOs !== 'undefined') {
-        const nextHos = JSON.parse(snap.secretHOsJson);
-        if (typeof hydrateRefs === 'function') await hydrateRefs(nextHos);
-        else if (typeof replaceRefs === 'function') replaceRefs(nextHos);
-        secretHOs = nextHos;
-      }
-      if (typeof currentScenarioId !== 'undefined') currentScenarioId = snap.currentScenarioId;
-      if (typeof activeHO !== 'undefined') activeHO = snap.activeHO;
+      const restoreOneScenario = async (sid, snap, targetIndex) => {
+        const idStr = String(sid);
+        touchedIds.push(idStr);
+        const list = Array.isArray(appState.scenarios) ? appState.scenarios : (appState.scenarios = []);
+        const curIdx = list.findIndex(s => s && String(s.id) === idStr);
+        if (!snap) {
+          if (curIdx >= 0) list.splice(curIdx, 1);
+          if (typeof window.markScenarioDeleted === 'function') window.markScenarioDeleted(idStr);
+          (appState.deletedScenarios = appState.deletedScenarios || {})[idStr] = Date.now();
+          baselineScenarios.delete(idStr);
+          return;
+        }
+        const restored = JSON.parse(JSON.stringify(snap));
+        const wasHydrated = snap._detailHydrated !== false;
+        restored._detailHydrated = wasHydrated;
+        if (wasHydrated) {
+          if (restored.docTexts === undefined && prevDocTextsById.has(idStr)) {
+            restored.docTexts = prevDocTextsById.get(idStr);
+          }
+        }
+        if (restored.assetCatalog === undefined && prevAssetCatalogById.has(idStr)) {
+          restored.assetCatalog = prevAssetCatalogById.get(idStr);
+        }
+        if (typeof hydrateRefs === 'function') await hydrateRefs(restored);
+        else if (typeof replaceRefs === 'function') replaceRefs(restored);
+        if (wasHydrated && typeof window.computeScenarioUsedAssetIds === 'function') {
+          restored.usedAssetIds = window.computeScenarioUsedAssetIds(restored);
+        }
+        if (curIdx >= 0) {
+          list[curIdx] = restored;
+        } else if (typeof targetIndex === 'number' && targetIndex >= 0 && targetIndex <= list.length) {
+          list.splice(targetIndex, 0, restored);
+        } else {
+          list.push(restored);
+        }
+        if (appState.deletedScenarios && idStr in appState.deletedScenarios) {
+          delete appState.deletedScenarios[idStr];
+        }
+        if (wasHydrated && typeof window.markScenarioDirty === 'function') {
+          window.markScenarioDirty(idStr);
+        } else if (typeof window.markGlobalMetaDirty === 'function') {
+          window.markGlobalMetaDirty();
+        }
+        if (typeof window.primeScenarioSigs === 'function') window.primeScenarioSigs([idStr]);
+        const rec = makeScenarioRec(restored);
+        if (rec) baselineScenarios.set(idStr, rec);
+      };
 
+      if (entry.type === 'scenario') {
+        const targetSnap = isUndo ? entry.before : entry.after;
+        const targetIdx = isUndo ? entry.beforeIndex : entry.afterIndex;
+        await restoreOneScenario(entry.id, targetSnap, targetIdx);
+      } else {
+        const targetGlobal = isUndo ? entry.globalBefore : entry.globalAfter;
+        if (targetGlobal && typeof targetGlobal === 'object') {
+          globalChanged = true;
+          const curScenarios = Array.isArray(appState.scenarios) ? appState.scenarios : [];
+          const nextGlobal = JSON.parse(JSON.stringify(targetGlobal));
+          if (typeof hydrateRefs === 'function') await hydrateRefs(nextGlobal);
+          else if (typeof replaceRefs === 'function') replaceRefs(nextGlobal);
+          nextGlobal.scenarios = curScenarios;
+          if (nextGlobal.assetCatalog === undefined && appState.assetCatalog !== undefined) {
+            nextGlobal.assetCatalog = appState.assetCatalog;
+          }
+          appState = nextGlobal;
+          if (typeof window.markGlobalMetaDirty === 'function') window.markGlobalMetaDirty();
+        }
+        const items = Array.isArray(entry.entries) ? entry.entries : [];
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          await restoreOneScenario(it.id, isUndo ? it.before : it.after, isUndo ? it.beforeIndex : it.afterIndex);
+        }
+        const targetOrder = isUndo ? entry.orderBefore : entry.orderAfter;
+        if (Array.isArray(targetOrder) && Array.isArray(appState.scenarios)) {
+          const byId = new Map(appState.scenarios.filter(s => s && s.id != null).map(s => [String(s.id), s]));
+          const reordered = [];
+          const seen = new Set();
+          for (let i = 0; i < targetOrder.length; i++) {
+            const sid = String(targetOrder[i]);
+            const sc = byId.get(sid);
+            if (sc && !seen.has(sid)) { reordered.push(sc); seen.add(sid); }
+          }
+          appState.scenarios.forEach(sc => {
+            if (sc && sc.id != null) {
+              const sid = String(sc.id);
+              if (!seen.has(sid)) { reordered.push(sc); seen.add(sid); }
+            }
+          });
+          appState.scenarios = reordered;
+        }
+      }
+
+      const targetUi = isUndo ? entry.uiBefore : entry.uiAfter;
       const ccf = window.CCF;
+      if (targetUi) {
+        if (typeof blockOrder !== 'undefined' && targetUi.blockOrderJson != null) {
+          const nextBlocks = JSON.parse(targetUi.blockOrderJson);
+          if (typeof hydrateRefs === 'function') await hydrateRefs(nextBlocks);
+          else if (typeof replaceRefs === 'function') replaceRefs(nextBlocks);
+          blockOrder = nextBlocks;
+        }
+        if (typeof secretHOs !== 'undefined' && targetUi.secretHOsJson != null) {
+          const nextHos = JSON.parse(targetUi.secretHOsJson);
+          if (typeof hydrateRefs === 'function') await hydrateRefs(nextHos);
+          else if (typeof replaceRefs === 'function') replaceRefs(nextHos);
+          secretHOs = nextHos;
+        }
+        if (typeof currentScenarioId !== 'undefined') currentScenarioId = targetUi.currentScenarioId;
+        if (typeof activeHO !== 'undefined') activeHO = targetUi.activeHO;
+        if (ccf && ccf.S) {
+          ccf.S.key = targetUi.ccfKey || '_default';
+          ccf.S.roomId = targetUi.ccfRoomId || null;
+          if (targetUi.ccfView) ccf.S.view = targetUi.ccfView;
+          if (ccf.S.key === '_default' && targetUi.ccfUnlinkedJson && ccf.saveRoomContainer) {
+            const rooms = JSON.parse(targetUi.ccfUnlinkedJson);
+            ccf.saveRoomContainer('_default', { version: 2, activeRoomId: ccf.S.roomId, rooms });
+          }
+        }
+      }
+
+      if (ccf && typeof ccf.invalidateRoomCache === 'function') {
+        touchedIds.forEach(sid => ccf.invalidateRoomCache(sid));
+      }
       if (ccf && ccf.S) {
-        ccf.S.key = snap.ccfKey || '_default';
-        ccf.S.roomId = snap.ccfRoomId || null;
-        if (snap.ccfView) ccf.S.view = snap.ccfView;
-        if (ccf.S.key === '_default' && snap.ccfUnlinkedJson && ccf.saveRoomContainer) {
-          const rooms = JSON.parse(snap.ccfUnlinkedJson);
-          ccf.saveRoomContainer('_default', { version: 2, activeRoomId: ccf.S.roomId, rooms });
-        } else if (ccf.S.key !== '_default' && ccf.getRoomContainer && ccf.saveRoomContainer) {
+        if (ccf.S.key !== '_default' && ccf.getRoomContainer && ccf.saveRoomContainer && touchedIds.includes(String(ccf.S.key))) {
           ccf.saveRoomContainer(ccf.S.key, ccf.getRoomContainer(ccf.S.key));
         }
-        if (ccf.readProject) {
+        if (ccf.readProject && ccf.getRoomContainer) {
           const container = ccf.getRoomContainer(ccf.S.key);
           ccf.S.rooms = container.rooms;
           if (!ccf.S.rooms.some(r => r.id === ccf.S.roomId)) ccf.S.roomId = container.activeRoomId;
@@ -2760,14 +3992,23 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
         }
       }
 
+      if (ccf && ccf.assets) {
+        if (typeof ccf.assets.invalidateUnified === 'function') ccf.assets.invalidateUnified(null, true);
+        if (typeof ccf.assets.invalidateUsage === 'function') ccf.assets.invalidateUsage();
+      }
+      try { if (window.CommonAssets && typeof window.CommonAssets.invalidate === 'function') window.CommonAssets.invalidate(); } catch (_) { }
+
+      if (typeof window.resetDBViewCache === 'function') window.resetDBViewCache();
       if (typeof populateScenarioDBSelect === 'function') populateScenarioDBSelect();
-      if (typeof renderDBView === 'function') renderDBView();
+      if (typeof renderDBView === 'function') renderDBView(true);
+      if (typeof renderSidebarTags === 'function') renderSidebarTags();
       if (typeof renderBlockUI === 'function') renderBlockUI();
       if (typeof renderPreview === 'function') renderPreview();
       if (typeof renderHOTabs === 'function') renderHOTabs();
       if (typeof renderGalleryAll === 'function') renderGalleryAll();
       if (ccf && ccf.S && ccf.S.ready) {
         if (ccf.buildProjectSelect) ccf.buildProjectSelect();
+        if (ccf.renderRoomSelect) ccf.renderRoomSelect();
         if (ccf.renderProps) ccf.renderProps();
         if (ccf.renderCenter) ccf.renderCenter();
         if (ccf.buildDocSelect) ccf.buildDocSelect();
@@ -2775,8 +4016,13 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
         if (ccf.assets && ccf.assets.refreshModal) ccf.assets.refreshModal();
       }
       window.dispatchEvent(new Event('ccf-refs-changed'));
-      if (typeof saveState === 'function') saveState();
-      baseline = capture();
+      if (typeof saveState === 'function') saveState(globalChanged && !touchedIds.length);
+
+      baselineOrder = getScenarioIdOrder();
+      baselineGlobalJson = captureGlobalJson();
+      baselineGlobalSig = shortHash(baselineGlobalJson);
+      baselineUi = captureUi();
+      touchedSinceBaseline.clear();
     } finally {
       restoring = false;
     }
@@ -2789,10 +4035,9 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     }
     const entry = undoStack.pop();
     try {
-      const cur = capture();
-      redoStack.push({ snap: cur, label: entry.label });
+      await applyDiffEntry(entry, 'undo');
+      redoStack.push(entry);
       if (redoStack.length > MAX_STEPS) redoStack.shift();
-      await applySnapshot(entry.snap);
       if (typeof toast === 'function') toast('↩️ 元に戻しました' + (entry.label ? '（' + entry.label + '）' : ''));
       return true;
     } catch (e) {
@@ -2808,10 +4053,9 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     }
     const entry = redoStack.pop();
     try {
-      const cur = capture();
-      undoStack.push({ snap: cur, label: entry.label });
+      await applyDiffEntry(entry, 'redo');
+      undoStack.push(entry);
       if (undoStack.length > MAX_STEPS) undoStack.shift();
-      await applySnapshot(entry.snap);
       if (typeof toast === 'function') toast('↪️ やり直しました' + (entry.label ? '（' + entry.label + '）' : ''));
       return true;
     } catch (e) {
@@ -2825,8 +4069,26 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
       if (!s) return;
       for (const m of String(s).matchAll(/@img:([a-z0-9]+)/g)) usedSet.add(m[1]);
     };
-    undoStack.forEach(e => { scanStr(e.snap.appStateJson); scanStr(e.snap.blockOrderJson); scanStr(e.snap.secretHOsJson); });
-    redoStack.forEach(e => { scanStr(e.snap.appStateJson); scanStr(e.snap.blockOrderJson); scanStr(e.snap.secretHOsJson); });
+    const scanVal = v => {
+      if (!v) return;
+      if (typeof v === 'string') { scanStr(v); return; }
+      try { scanStr(JSON.stringify(v)); } catch (_) { }
+    };
+    const scanEntry = e => {
+      if (!e) return;
+      if (e.type === 'scenario') {
+        scanVal(e.before);
+        scanVal(e.after);
+      } else if (e.type === 'batch_scenarios') {
+        if (Array.isArray(e.entries)) e.entries.forEach(it => { scanVal(it.before); scanVal(it.after); });
+        scanVal(e.globalBefore);
+        scanVal(e.globalAfter);
+      }
+      if (e.uiBefore) { scanStr(e.uiBefore.blockOrderJson); scanStr(e.uiBefore.secretHOsJson); }
+      if (e.uiAfter) { scanStr(e.uiAfter.blockOrderJson); scanStr(e.uiAfter.secretHOsJson); }
+    };
+    undoStack.forEach(scanEntry);
+    redoStack.forEach(scanEntry);
   }
 
   const isTextFocused = () => {
@@ -2856,12 +4118,30 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
     }
   });
 
-  // 既存関数（saveState / renderBlockUI）の変更を暗黙検知してバックアップ履歴を記録
+  window.__onHistoryScenarioTouched = sid => {
+    if (restoring || sid == null || sid === '') return;
+    const idStr = String(sid);
+    touchedSinceBaseline.add(idStr);
+    if (pendingTx && pendingTx.candidateIds) pendingTx.candidateIds.add(idStr);
+    if (pendingCheckpoint && pendingCheckpoint.candidateIds) pendingCheckpoint.candidateIds.add(idStr);
+  };
+  window.__onHistoryScenarioHydrated = sid => {
+    if (restoring || sid == null || sid === '') return;
+    syncScenarioBaseline(sid);
+  };
+
+  // 既存関数（saveState / renderBlockUI）の変更を暗黙検知して差分履歴を記録
   window.addEventListener('DOMContentLoaded', () => {
-    if (typeof window.requestIdleCallback === 'function') {
-      window.requestIdleCallback(() => syncBaseline(), { timeout: 3000 });
+    const initBl = () => syncBaseline({ forceFull: true });
+    if (window.appReady && typeof window.appReady.then === 'function') {
+      window.appReady.then(() => {
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(initBl, { timeout: 1000 });
+        else setTimeout(initBl, 50);
+      });
+    } else if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(initBl, { timeout: 3000 });
     } else {
-      setTimeout(syncBaseline, 3000);
+      setTimeout(initBl, 3000);
     }
     if (typeof saveState === 'function') {
       const origSave = saveState;
@@ -2869,7 +4149,9 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
         if (window.CCF && CCF.library && typeof CCF.library.markSelfSave === 'function') CCF.library.markSelfSave(2000);
         const res = origSave.apply(this, args);
         const opts = args[1];
-        if (!restoring && baseline && !(opts && opts.skipCloud) && !isHistorySyncActive()) autoRecord('');
+        if (!restoring && baselineReady && !(opts && opts.skipCloud) && !isHistorySyncActive() && !(typeof window.isInSaveBatch === 'function' && window.isInSaveBatch())) {
+          autoRecord('');
+        }
         return res;
       };
     }
@@ -2877,13 +4159,26 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
       const origBlock = renderBlockUI;
       renderBlockUI = function (...args) {
         const res = origBlock.apply(this, args);
-        if (!restoring && baseline) autoRecord('ブロック編集');
+        if (!restoring && baselineReady && !(typeof window.isInSaveBatch === 'function' && window.isInSaveBatch())) {
+          autoRecord('ブロック編集');
+        }
         return res;
       };
     }
   });
 
-  window.AppHistory = { checkpoint, syncBaseline, undo, redo, collectUsedHashes, canUndo: () => undoStack.length > 0, canRedo: () => redoStack.length > 0 };
+  window.AppHistory = {
+    checkpoint,
+    runTransaction,
+    autoRecord,
+    syncBaseline,
+    syncScenarioBaseline,
+    undo,
+    redo,
+    collectUsedHashes,
+    canUndo: () => undoStack.length > 0,
+    canRedo: () => redoStack.length > 0
+  };
 })();
 
 // =====================================================================
@@ -2984,15 +4279,24 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
       seen.add(k);
       out.push({ path: p, name: name || (window.CCFPdfViewer ? CCFPdfViewer.baseName(p) : String(p).split(/[\\/]/).pop()), kind });
     };
+    const existsFast = (p, defVal) => {
+      if (!p) return false;
+      if (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON) return true;
+      if (window.CCF && CCF.assets && typeof CCF.assets.pathExistsCached === 'function') {
+        return CCF.assets.pathExistsCached(p, { defaultVal: defVal });
+      }
+      if (getShellIpc()) return !!defVal;
+      try { return !!(typeof fs !== 'undefined' && fs && fs.existsSync(p)); } catch (_) { return false; }
+    };
     if (sc && Array.isArray(sc.docs)) {
       sc.docs.forEach(d => {
         if (!d || !/\.(pdf|txt|html?|md|docx?)$/i.test(d.name || '')) return;
         let resolved = '';
-        if (d.path && (typeof IS_ELECTRON === 'undefined' || !IS_ELECTRON || (typeof fs !== 'undefined' && fs && fs.existsSync(d.path)))) resolved = d.path;
+        if (d.path && existsFast(d.path, true)) resolved = d.path;
         if (!resolved && typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && typeof path !== 'undefined' && typeof DATA_ROOT !== 'undefined' && DATA_ROOT && d.rel) {
           try {
             const abs = path.resolve(DATA_ROOT, d.rel);
-            if (typeof fs !== 'undefined' && fs && fs.existsSync(abs)) resolved = abs;
+            if (existsFast(abs, false)) resolved = abs;
           } catch (_) {}
         }
         if (!resolved && d.cloudSha) resolved = `cloud-asset://${d.cloudSha}/${encodeURIComponent(d.name || 'doc.pdf')}`;
@@ -3355,6 +4659,7 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
   async function saveMobileMemo() {
     const sc = (typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios.find(s => String(s.id) === String(M.scId)) : null;
     if (!sc) return;
+    if (typeof window.ensureScenarioHydrated === 'function') await window.ensureScenarioHydrated(sc.id);
     const psEl = document.getElementById('mrPlayStatusEdit');
     const naEl = document.getElementById('mrNotesEdit');
     const trEl = document.getElementById('mrTrailerEdit');
@@ -3369,6 +4674,7 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
       else ho.text = ta.value;
     });
     if (typeof applyFlatToBlocks === 'function') applyFlatToBlocks(sc);
+    if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
     if (typeof saveState === 'function') saveState();
     if (typeof renderDBView === 'function') renderDBView();
     M.memoDirty = false;
@@ -3404,6 +4710,9 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
         M.scId = openCard.dataset.mrOpen;
         M.screen = 'reader';
         M.tab = 'read';
+        if (typeof window.ensureScenarioHydrated === 'function') {
+          await window.ensureScenarioHydrated(M.scId);
+        }
         const sc = (appState.scenarios || []).find(s => String(s.id) === String(M.scId));
         const docs = collectScenarioDocs(sc);
         M.selectedDoc = docs.length ? docs[0].path : '__extracted__';

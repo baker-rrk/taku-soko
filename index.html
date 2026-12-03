@@ -95,7 +95,10 @@
       </nav>
       <div class="sb-filter">
         <label class="sb-label" for="sbSearch">🔎 シナリオを検索</label>
-        <input type="search" id="sbSearch" placeholder="タイトル・作者・システム・タグ…" autocomplete="off">
+        <div class="search-input-wrap search-input-wrap-sb">
+          <input type="search" id="sbSearch" placeholder="タイトル・作者・システム・タグ…" autocomplete="off">
+          <button type="button" class="search-clear-btn" data-clear-search="sbSearch" aria-label="検索をクリア" title="検索をクリア (Esc)" hidden>✕</button>
+        </div>
         <div class="sb-label">🏷️ 絞り込みタグ</div>
         <div id="sbSelBar" class="sb-selbar" style="display:none;"></div>
         <div id="sbTags" class="sb-tags"></div>
@@ -387,7 +390,10 @@
     <div class="card-title">
       📊 ダッシュボード集計 & フィルター・ソート
       <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-        <input type="text" id="dbSearchInput" placeholder="名前・作者・システム・技能・備考・タグ等（スペースでAND）" title="全角/半角・ひらがな/カタカナの違いは無視して検索します" style="width:260px; padding:6px 10px;" data-on-input="debouncedDB">
+        <div class="search-input-wrap search-input-wrap-db">
+          <input type="text" id="dbSearchInput" placeholder="名前・作者・システム・技能・備考・タグ等（スペースでAND）" title="全角/半角・ひらがな/カタカナの違いは無視して検索します" data-on-input="debouncedDB">
+          <button type="button" class="search-clear-btn" data-clear-search="dbSearchInput" aria-label="検索をクリア" title="検索をクリア (Esc)" hidden>✕</button>
+        </div>
         <select id="dbFilterStatus" style="width:130px; padding:6px;" data-on-change="renderDBView">
           <option value="all">すべての状態</option>
           <option value="unposted">未投稿のみ</option>

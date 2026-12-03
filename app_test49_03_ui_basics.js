@@ -114,6 +114,9 @@
     return t;
   }
   function getCopyText() {
+    if (typeof activeHO === 'number' && activeHO >= 0 && typeof secretHOs !== 'undefined' && Array.isArray(secretHOs) && secretHOs[activeHO] && typeof getHoCopyText === 'function') {
+      return getHoCopyText(secretHOs[activeHO]);
+    }
     return buildPostData().map((c, i) => {
       const t = finalText(c);   // 縦並びOFFのURL画像は本文に入る（実際の送信と同じ）
       return i === 0 ? t : `\n\n----- ✂️ 分割（ここから${i + 1}通目）-----\n\n` + t;
@@ -258,11 +261,35 @@
 
     ensureChannelIds(); appState.scenarios.forEach(normalizePosted);
     if (_prevSchema < 3) { appState.scenarios.forEach(migrateScenarioBlocks); saveState(); }
+    if (typeof migrateSubItemUnderlineV1 === 'function' && migrateSubItemUnderlineV1(appState)) {
+      saveState(false, { skipDetailEdited: true });
+    }
     if (typeof normalizeAllScenariosSystemData === 'function' && normalizeAllScenariosSystemData(appState)) {
       saveState(false, { skipDetailEdited: true });
     }
     primeScenarioSigs();   // v3: ブロックを正とする構造へ移行
     await restoreDraft();
+    if (typeof window !== 'undefined' && window.__migratedSubItemUnderlineThisBoot) {
+      window.__migratedSubItemUnderlineThisBoot = false;
+      const migrateArr = blocks => {
+        let changed = false;
+        (Array.isArray(blocks) ? blocks : []).forEach(b => {
+          if (!b || !Array.isArray(b.subItems)) return;
+          b.subItems.forEach(si => {
+            if (!si || typeof si !== 'object') return;
+            if (typeof isSubSplit === 'function' ? isSubSplit(si) : (si.type === 'split' || si.type === 'divider')) return;
+            if (typeof isSubImage === 'function' ? isSubImage(si) : (si.type === 'image')) return;
+            if (si.style !== 'underline') { si.style = 'underline'; changed = true; }
+          });
+        });
+        return changed;
+      };
+      let draftChanged = migrateArr(blockOrder);
+      if (typeof secretHOs !== 'undefined' && Array.isArray(secretHOs)) {
+        secretHOs.forEach(h => { if (h && migrateArr(h.blocks)) draftChanged = true; });
+      }
+      if (draftChanged && typeof saveDraft === 'function') saveDraft();
+    }
     { const ls = blockOrder.find(b => b.id === 'shopUrl'), lt = blockOrder.find(b => b.id === 'trailer');   // 旧形式の下書きに残った項目を上部の入力欄へ移す
       const su = document.getElementById('topShopUrl'), tr = document.getElementById('topTrailer');
       if (ls && ls.val && !su.value) su.value = ls.val; if (lt && lt.val && !tr.value) tr.value = lt.val;
@@ -345,8 +372,21 @@
     return null;
   }
 
-function mdToHtml(text) {   // プレビュー用の簡易Markdown（見出し・引用・太字・コード・スポイラー＋概要項目2列Flex描画）
-    const inline = t => escapeHTML(t.replace(/\u200B/g, '')).replace(/`([^`\n]+)`/g, '<code class="md-code">$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/\|\|([^|\n]+)\|\|/g, '<span class="md-spoiler">$1</span>').replace(/:link:/g, '🔗');
+function mdToHtml(text) {   // プレビュー用の簡易Markdown（見出し・引用・太字・下線・コード・スポイラー＋概要項目2列Flex描画）
+    const inline = t => {
+      const codeSpans = [];
+      let s = escapeHTML(t.replace(/\u200B/g, '')).replace(/`([^`\n]+)`/g, (_, c) => {
+        const idx = codeSpans.length;
+        codeSpans.push(`<code class="md-code">${c}</code>`);
+        return `\uE000C${idx}\uE001`;
+      });
+      s = s
+        .replace(/__((?:[^_\n]|_(?!_))+)__/g, '<u>$1</u>')
+        .replace(/\*\*((?:[^*\n]|\*(?!\*))+)\*\*/g, '<b>$1</b>')
+        .replace(/\|\|([^|\n]+)\|\|/g, '<span class="md-spoiler">$1</span>')
+        .replace(/:link:/g, '🔗');
+      return s.replace(/\uE000C(\d+)\uE001/g, (_, i) => codeSpans[Number(i)] || '');
+    };
     const out = []; let code = null;
     const knownPrefixes = getActiveSummaryLabelPrefixes();
     const lines = String(text == null ? '' : text).split('\n');
@@ -497,7 +537,7 @@ function autoSyncToDBOnPost(title, targetChannelIds, opts) {
     const prev = existingIdx !== -1 ? appState.scenarios[existingIdx] : null;
     const imageBlocks = blockOrder.filter(b => b.type === 'image' && b.previewUrl);
     const imageUrl = imageBlocks.length > 0 ? imageBlocks[0].previewUrl : (prev ? (prev.imageUrl || "") : "");
-    const fullBlockData = JSON.parse(JSON.stringify(blockOrder.map(b => ({ ...b, file: null }))));
+    const fullBlockData = JSON.parse(JSON.stringify(blockOrder.map(b => typeof stripBlockFiles === 'function' ? stripBlockFiles(b) : ({ ...b, file: null }))));
     const scData = Object.assign({}, prev, {
       id: (prev && prev.id) || uid(), title, system: getSumValFromBlock('システム'),
       shopUrl: document.getElementById('topShopUrl').value, trailer: document.getElementById('topTrailer').value,
@@ -514,6 +554,7 @@ function autoSyncToDBOnPost(title, targetChannelIds, opts) {
     targetChannelIds.forEach(id => { const c = chById(id); setPosted(scData, id, true, c ? tagsForChannel(c) : []); });
     if (existingIdx !== -1) appState.scenarios[existingIdx] = scData; else appState.scenarios.push(scData);
     currentScenarioId = scData.id;
+    if (typeof window.bumpSidebarTagVersion === 'function') window.bumpSidebarTagVersion();
     saveState(); populateScenarioDBSelect(); renderDBView();
     updateEditScenarioBanner();
     if (typeof refreshPostDocList === 'function') refreshPostDocList({ autoOpen: false });
@@ -531,3 +572,700 @@ function autoSyncToDBOnPost(title, targetChannelIds, opts) {
   }
 
   // 投稿状態（投稿済みチャンネル・保存タグ）を手動で変更するダイアログ
+
+  // ======================================================================
+  // 汎用・超軽量 仮想スクロール基盤 window.TakuVirtualGrid
+  // （カードグリッド／1列リスト／テーブル <tbody> すべてで O(1) DOM制御）
+  // ======================================================================
+  (function () {
+    class TakuVirtualGrid {
+      constructor(options = {}) {
+        this.scrollContainer = options.scrollContainer || null;
+        this.host = options.host || null;
+        this.items = Array.isArray(options.items) ? options.items : [];
+        this.renderItem = typeof options.renderItem === 'function' ? options.renderItem : (() => '');
+        this.mode = options.mode === 'table' ? 'table' : (options.mode === 'list' ? 'list' : 'grid');
+        this.minColWidth = Math.max(40, Number(options.minColWidth) || 280);
+        this.fixedColumns = Math.max(0, Number(options.columns) || 0);
+        this.rowHeight = Math.max(24, Number(options.rowHeight) || 320);
+        this.gap = this.mode === 'table' ? 0 : Math.max(0, Number(options.gap ?? 16));
+        this.overscanRows = Math.max(0, Number(options.overscanRows ?? 2));
+        this.colSpan = Math.max(1, Number(options.colSpan) || 1);
+        this.fixedRowHeight = options.fixedRowHeight !== false;
+        this.emptyHtml = typeof options.emptyHtml === 'string' ? options.emptyHtml : '';
+        this.onBeforeRangeChange = typeof options.onBeforeRangeChange === 'function' ? options.onBeforeRangeChange : null;
+        this.onAfterRender = typeof options.onAfterRender === 'function' ? options.onAfterRender : null;
+        this.cleanup = typeof options.cleanup === 'function' ? options.cleanup : null;
+
+        this._destroyed = false;
+        this._rafId = 0;
+        this._pendingForce = false;
+        this._needsRender = false;
+        this._startRow = -1;
+        this._endRow = -1;
+        this._startIndex = 0;
+        this._endIndex = 0;
+        this._cols = 1;
+        this._totalRows = 0;
+        this._totalHeight = -1;
+        this._hasTopSpacer = false;
+        this._lastWidth = 0;
+        this._spacer = null;
+        this._viewport = null;
+        this._ro = null;
+
+        this._onScroll = this._handleScroll.bind(this);
+        this._onResize = this._handleResize.bind(this);
+
+        if (this.host) {
+          this._setupDom();
+          this._bindEvents();
+        }
+      }
+
+      _setupDom() {
+        if (!this.host) return;
+        if (this.mode === 'table') {
+          this.host.classList.add('tvg-table-body');
+          return;
+        }
+        this.host.classList.add('tvg-host', this.mode === 'list' ? 'tvg-mode-list' : 'tvg-mode-grid');
+        this.host.innerHTML = '';
+        const spacer = document.createElement('div');
+        spacer.className = 'tvg-spacer';
+        const viewport = document.createElement('div');
+        viewport.className = this.mode === 'list' ? 'tvg-viewport tvg-list' : 'tvg-viewport tvg-grid';
+        spacer.appendChild(viewport);
+        this.host.appendChild(spacer);
+        this._spacer = spacer;
+        this._viewport = viewport;
+      }
+
+      _bindEvents() {
+        if (this.scrollContainer && this.scrollContainer !== window && typeof this.scrollContainer.addEventListener === 'function') {
+          this.scrollContainer.addEventListener('scroll', this._onScroll, { passive: true });
+        }
+        window.addEventListener('scroll', this._onScroll, { passive: true });
+        window.addEventListener('resize', this._onResize, { passive: true });
+        if (typeof ResizeObserver === 'function' && this.host) {
+          this._ro = new ResizeObserver(() => {
+            if (this._destroyed) return;
+            this._scheduleRender(this._needsRender);
+          });
+          const target = (this.mode === 'table' && this.host.parentElement) ? this.host.parentElement : this.host;
+          this._ro.observe(target);
+          if (this.scrollContainer && this.scrollContainer !== window && this.scrollContainer !== target) {
+            this._ro.observe(this.scrollContainer);
+          }
+        }
+      }
+
+      _isHostVisible() {
+        if (!this.host || !this.host.isConnected) return false;
+        const target = (this.mode === 'table' && this.host.parentElement) ? this.host.parentElement : this.host;
+        const r = target.getBoundingClientRect();
+        return r.width > 0 || target.offsetParent !== null;
+      }
+
+      _isElementScrollable() {
+        const sc = this.scrollContainer;
+        if (!sc || sc === window || !sc.isConnected) return false;
+        const cs = window.getComputedStyle(sc);
+        return cs && cs.overflowY !== 'visible' && cs.overflowY !== 'hidden';
+      }
+
+      _measureHostWidth() {
+        if (!this.host) return 900;
+        if (this.host.clientWidth > 0) return this.host.clientWidth;
+        if (this.host.parentElement && this.host.parentElement.clientWidth > 0) return this.host.parentElement.clientWidth;
+        if (this.scrollContainer && this.scrollContainer !== window && this.scrollContainer.clientWidth > 0) {
+          return this.scrollContainer.clientWidth;
+        }
+        return this._lastWidth || window.innerWidth || 900;
+      }
+
+      _computeCols() {
+        if (this.mode === 'list' || this.mode === 'table') return 1;
+        if (this.fixedColumns > 0) return this.fixedColumns;
+        const w = this._measureHostWidth();
+        if (w > 0) this._lastWidth = w;
+        return Math.max(1, Math.floor((w + this.gap) / (this.minColWidth + this.gap)));
+      }
+
+      _computeViewportMetrics() {
+        const hostRect = this.host.getBoundingClientRect();
+        if (this._isElementScrollable()) {
+          const scRect = this.scrollContainer.getBoundingClientRect();
+          return {
+            relativeScrollTop: scRect.top - hostRect.top,
+            viewportHeight: this.scrollContainer.clientHeight || window.innerHeight || 800
+          };
+        }
+        return {
+          relativeScrollTop: -hostRect.top,
+          viewportHeight: window.innerHeight || 800
+        };
+      }
+
+      _handleScroll() {
+        if (this._destroyed) return;
+        this._scheduleRender(false);
+      }
+
+      _handleResize() {
+        if (this._destroyed) return;
+        this._scheduleRender(false);
+      }
+
+      _scheduleRender(force) {
+        if (this._destroyed) return;
+        if (force) this._pendingForce = true;
+        if (this._rafId) return;
+        this._rafId = requestAnimationFrame(() => {
+          this._rafId = 0;
+          const f = this._pendingForce;
+          this._pendingForce = false;
+          this._render(f);
+        });
+      }
+
+      _invokeBeforeChange(nextStartIdx, nextEndIdx, nextStartRow, nextEndRow) {
+        const info = {
+          startIndex: nextStartIdx,
+          endIndex: nextEndIdx,
+          prevStartIndex: this._startIndex,
+          prevEndIndex: this._endIndex,
+          startRow: nextStartRow,
+          endRow: nextEndRow,
+          host: this.host
+        };
+        if (this.onBeforeRangeChange) {
+          try { this.onBeforeRangeChange(info); } catch (e) { if (typeof logSoft === 'function') logSoft('TakuVirtualGrid.onBeforeRangeChange', e); }
+        }
+        if (this.cleanup) {
+          try { this.cleanup(info); } catch (e) { if (typeof logSoft === 'function') logSoft('TakuVirtualGrid.cleanup', e); }
+        }
+      }
+
+      _render(force = false) {
+        if (this._destroyed || !this.host) return;
+        if (!this._isHostVisible()) {
+          this._needsRender = true;
+          return;
+        }
+        this._needsRender = false;
+
+        const count = this.items.length;
+        const cols = this._computeCols();
+        const stride = this.rowHeight + this.gap;
+        const totalRows = cols > 0 ? Math.ceil(count / cols) : 0;
+        const totalHeight = totalRows > 0 ? (totalRows * this.rowHeight + Math.max(0, totalRows - 1) * this.gap) : 0;
+
+        if (count === 0) {
+          if (!force && this._startRow === 0 && this._endRow === 0 && this._totalHeight === 0) return;
+          this._invokeBeforeChange(0, 0, 0, 0);
+          this._startRow = 0;
+          this._endRow = 0;
+          this._startIndex = 0;
+          this._endIndex = 0;
+          this._cols = cols;
+          this._totalRows = 0;
+          this._totalHeight = 0;
+          this._hasTopSpacer = false;
+          if (this.mode === 'table') {
+            this.host.innerHTML = this.emptyHtml || '';
+          } else {
+            if (!this._spacer || !this._spacer.isConnected) this._setupDom();
+            this._spacer.style.height = '0px';
+            this._viewport.style.transform = 'translate3d(0,0,0)';
+            this._viewport.innerHTML = this.emptyHtml || '';
+          }
+          if (this.onAfterRender) {
+            try { this.onAfterRender({ startIndex: 0, endIndex: 0, startRow: 0, endRow: 0, cols, renderedCount: 0, host: this.host }); } catch (_) {}
+          }
+          return;
+        }
+
+        const { relativeScrollTop, viewportHeight } = this._computeViewportMetrics();
+        const visStartRow = Math.floor(Math.max(0, relativeScrollTop) / stride);
+        const visEndRow = Math.ceil(Math.max(0, relativeScrollTop + viewportHeight) / stride);
+        const startRow = Math.max(0, Math.min(totalRows - 1, visStartRow - this.overscanRows));
+        const endRow = Math.min(totalRows, Math.max(startRow + 1, visEndRow + this.overscanRows));
+
+        if (!force && startRow === this._startRow && endRow === this._endRow && cols === this._cols && totalHeight === this._totalHeight) {
+          return;
+        }
+
+        const startIndex = startRow * cols;
+        const endIndex = Math.min(count, endRow * cols);
+
+        this._invokeBeforeChange(startIndex, endIndex, startRow, endRow);
+
+        this._startRow = startRow;
+        this._endRow = endRow;
+        this._startIndex = startIndex;
+        this._endIndex = endIndex;
+        this._cols = cols;
+        this._totalRows = totalRows;
+        this._totalHeight = totalHeight;
+
+        const htmlParts = [];
+        let domNodes = null;
+        for (let i = startIndex; i < endIndex; i++) {
+          const out = this.renderItem(this.items[i], i);
+          if (typeof out === 'string') {
+            if (domNodes) {
+              const tmp = document.createElement(this.mode === 'table' ? 'tbody' : 'div');
+              tmp.innerHTML = out;
+              while (tmp.firstChild) domNodes.push(tmp.firstChild);
+            } else {
+              htmlParts.push(out);
+            }
+          } else if (out && typeof out === 'object' && out.nodeType) {
+            if (!domNodes) {
+              domNodes = [];
+              if (htmlParts.length) {
+                const tmp = document.createElement(this.mode === 'table' ? 'tbody' : 'div');
+                tmp.innerHTML = htmlParts.join('');
+                while (tmp.firstChild) domNodes.push(tmp.firstChild);
+                htmlParts.length = 0;
+              }
+            }
+            domNodes.push(out);
+          }
+        }
+
+        if (this.mode === 'table') {
+          const topPx = startRow * stride;
+          const bottomPx = Math.max(0, (totalRows - endRow) * stride);
+          this._hasTopSpacer = topPx > 0;
+          const topTr = topPx > 0
+            ? `<tr class="tvg-spacer-row tvg-spacer-top" aria-hidden="true"><td colspan="${this.colSpan}" style="height:${topPx}px;"></td></tr>`
+            : '';
+          const bottomTr = bottomPx > 0
+            ? `<tr class="tvg-spacer-row tvg-spacer-bottom" aria-hidden="true"><td colspan="${this.colSpan}" style="height:${bottomPx}px;"></td></tr>`
+            : '';
+          if (domNodes) {
+            const frag = document.createDocumentFragment();
+            if (topTr) {
+              const t = document.createElement('tbody');
+              t.innerHTML = topTr;
+              if (t.firstChild) frag.appendChild(t.firstChild);
+            }
+            domNodes.forEach(n => frag.appendChild(n));
+            if (bottomTr) {
+              const t = document.createElement('tbody');
+              t.innerHTML = bottomTr;
+              if (t.firstChild) frag.appendChild(t.firstChild);
+            }
+            this.host.innerHTML = '';
+            this.host.appendChild(frag);
+          } else {
+            this.host.innerHTML = topTr + htmlParts.join('') + bottomTr;
+          }
+        } else {
+          if (!this._spacer || !this._spacer.isConnected || !this._viewport || !this._viewport.isConnected) {
+            this._setupDom();
+          }
+          const offsetY = startRow * stride;
+          this._spacer.style.height = `${totalHeight}px`;
+          this._viewport.style.transform = `translate3d(0, ${offsetY}px, 0)`;
+          if (this.mode === 'grid') {
+            this._viewport.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+            this._viewport.style.gap = `${this.gap}px`;
+            if (this.fixedRowHeight) this._viewport.style.gridAutoRows = `${this.rowHeight}px`;
+          } else {
+            this._viewport.style.gap = `${this.gap}px`;
+          }
+          if (domNodes) {
+            const frag = document.createDocumentFragment();
+            domNodes.forEach(n => frag.appendChild(n));
+            this._viewport.innerHTML = '';
+            this._viewport.appendChild(frag);
+          } else {
+            this._viewport.innerHTML = htmlParts.join('');
+          }
+        }
+
+        if (this.onAfterRender) {
+          try {
+            this.onAfterRender({
+              startIndex,
+              endIndex,
+              startRow,
+              endRow,
+              cols,
+              renderedCount: endIndex - startIndex,
+              host: this.host
+            });
+          } catch (e) {
+            if (typeof logSoft === 'function') logSoft('TakuVirtualGrid.onAfterRender', e);
+          }
+        }
+      }
+
+      setItems(newItems, opts = {}) {
+        if (this._destroyed) return;
+        this.items = Array.isArray(newItems) ? newItems : [];
+        if (opts && opts.resetScroll) {
+          if (this._isElementScrollable()) {
+            this.scrollContainer.scrollTop = 0;
+          } else if (this.scrollContainer === window || !this.scrollContainer) {
+            window.scrollTo(0, 0);
+          } else {
+            this.scrollContainer.scrollTop = 0;
+          }
+        }
+        this._render(true);
+      }
+
+      refresh(force = true) {
+        if (this._destroyed) return;
+        this._render(!!force);
+      }
+
+      patchItem(index, nextItem) {
+        if (this._destroyed || index < 0 || index >= this.items.length) return false;
+        if (arguments.length >= 2) this.items[index] = nextItem;
+        if (index < this._startIndex || index >= this._endIndex) return true; // 可視範囲外はDOM更新不要
+        const parent = this.mode === 'table' ? this.host : this._viewport;
+        if (!parent) return false;
+        const domIdx = (index - this._startIndex) + (this.mode === 'table' && this._hasTopSpacer ? 1 : 0);
+        const curEl = parent.children[domIdx];
+        if (!curEl) return false;
+        const out = this.renderItem(this.items[index], index);
+        if (typeof out === 'string') {
+          curEl.outerHTML = out;
+          return true;
+        }
+        if (out && typeof out === 'object' && out.nodeType) {
+          parent.replaceChild(out, curEl);
+          return true;
+        }
+        return false;
+      }
+
+      patchByPredicate(predicate, nextItem) {
+        if (typeof predicate !== 'function') return false;
+        const idx = this.items.findIndex(predicate);
+        if (idx < 0) return false;
+        return arguments.length >= 2 ? this.patchItem(idx, nextItem) : this.patchItem(idx);
+      }
+
+      getRenderedRange() {
+        return {
+          startIndex: this._startIndex,
+          endIndex: this._endIndex,
+          startRow: this._startRow,
+          endRow: this._endRow,
+          cols: this._cols,
+          totalRows: this._totalRows,
+          itemCount: this.items.length
+        };
+      }
+
+      destroy() {
+        if (this._destroyed) return;
+        this._destroyed = true;
+        if (this._rafId) { cancelAnimationFrame(this._rafId); this._rafId = 0; }
+        this._invokeBeforeChange(0, 0, 0, 0);
+        if (this._ro) { try { this._ro.disconnect(); } catch (_) {} this._ro = null; }
+        if (this.scrollContainer && this.scrollContainer !== window && typeof this.scrollContainer.removeEventListener === 'function') {
+          this.scrollContainer.removeEventListener('scroll', this._onScroll);
+        }
+        window.removeEventListener('scroll', this._onScroll);
+        window.removeEventListener('resize', this._onResize);
+        if (this.host) {
+          this.host.classList.remove('tvg-host', 'tvg-mode-grid', 'tvg-mode-list', 'tvg-table-body');
+          this.host.innerHTML = '';
+        }
+        this._spacer = null;
+        this._viewport = null;
+      }
+    }
+
+    window.TakuVirtualGrid = TakuVirtualGrid;
+  })();
+
+  // ======================================================================
+  // ユーザー操作優先スケジューラ window.TakuBgScheduler
+  // （入力・スクロール中 250ms 以内は normal/low の裏処理を自動譲歩・アイドル時消化）
+  // ======================================================================
+  (function () {
+    const BUSY_WINDOW_MS = 250;
+    const MAX_CONCURRENT = 2;
+    const PRIO_RANK = { high: 3, normal: 2, low: 1 };
+    const normPrio = p => (p === 'high' || p === 'low') ? p : 'normal';
+
+    let lastUserInputAt = 0;
+    let busyResumeTimer = 0;
+    let idlePumpHandle = 0;
+    let idlePumpKind = 0; // 1 = rIC, 2 = setTimeout
+    let activeCount = 0;
+    let seqCounter = 0;
+
+    const queues = { high: [], normal: [], low: [] };
+    const keyedPending = new Map(); // key -> entry
+    const keyedActive = new Map();  // key -> entry
+    const idleWaiters = [];
+
+    function isUserBusy() {
+      return lastUserInputAt > 0 && (Date.now() - lastUserInputAt) < BUSY_WINDOW_MS;
+    }
+
+    function flushIdleWaiters() {
+      if (!idleWaiters.length || isUserBusy()) return;
+      const list = idleWaiters.splice(0, idleWaiters.length);
+      for (const resolve of list) {
+        try { resolve(); } catch (_) {}
+      }
+    }
+
+    function scheduleBusyResume() {
+      if (busyResumeTimer) clearTimeout(busyResumeTimer);
+      const elapsed = Date.now() - lastUserInputAt;
+      const waitMs = Math.max(16, BUSY_WINDOW_MS - elapsed + 10);
+      busyResumeTimer = setTimeout(() => {
+        busyResumeTimer = 0;
+        if (isUserBusy()) {
+          scheduleBusyResume();
+          return;
+        }
+        flushIdleWaiters();
+        schedulePump();
+      }, waitMs);
+    }
+
+    function markUserBusy() {
+      lastUserInputAt = Date.now();
+      if (queues.normal.length || queues.low.length || idleWaiters.length) {
+        scheduleBusyResume();
+      }
+    }
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const evts = ['keydown', 'input', 'wheel', 'scroll', 'pointerdown', 'dragover'];
+      for (const ev of evts) {
+        document.addEventListener(ev, markUserBusy, { passive: true, capture: true });
+      }
+    }
+
+    function cancelIdlePump() {
+      if (!idlePumpHandle) return;
+      if (idlePumpKind === 1 && typeof cancelIdleCallback === 'function') {
+        try { cancelIdleCallback(idlePumpHandle); } catch (_) {}
+      } else {
+        clearTimeout(idlePumpHandle);
+      }
+      idlePumpHandle = 0;
+      idlePumpKind = 0;
+    }
+
+    function pickNextEntry() {
+      if (queues.high.length) return queues.high.shift();
+      if (isUserBusy()) return null;
+      if (queues.normal.length) return queues.normal.shift();
+      if (queues.low.length) return queues.low.shift();
+      return null;
+    }
+
+    function removeEntryFromQueue(entry) {
+      const q = queues[entry.priority];
+      if (!q) return;
+      const idx = q.indexOf(entry);
+      if (idx >= 0) q.splice(idx, 1);
+    }
+
+    function runEntry(entry) {
+      if (!entry || entry.canceled) return;
+      if (entry.key) {
+        keyedPending.delete(entry.key);
+        keyedActive.set(entry.key, entry);
+      }
+      activeCount++;
+      const ctx = {
+        key: entry.key,
+        priority: entry.priority,
+        get canceled() { return entry.canceled; },
+        isCanceled: () => entry.canceled
+      };
+      Promise.resolve()
+        .then(() => {
+          if (entry.canceled) return undefined;
+          return entry.taskFn(ctx);
+        })
+        .then(
+          res => entry.resolve(entry.canceled ? undefined : res),
+          err => {
+            if (entry.canceled) entry.resolve(undefined);
+            else entry.reject(err);
+          }
+        )
+        .finally(() => {
+          activeCount = Math.max(0, activeCount - 1);
+          if (entry.key && keyedActive.get(entry.key) === entry) {
+            keyedActive.delete(entry.key);
+          }
+          schedulePump();
+        });
+    }
+
+    function pump() {
+      idlePumpHandle = 0;
+      idlePumpKind = 0;
+      while (activeCount < MAX_CONCURRENT) {
+        const next = pickNextEntry();
+        if (!next) break;
+        runEntry(next);
+      }
+      if (activeCount < MAX_CONCURRENT && (queues.normal.length || queues.low.length) && isUserBusy()) {
+        scheduleBusyResume();
+      }
+    }
+
+    function schedulePump() {
+      if (activeCount >= MAX_CONCURRENT) return;
+      if (queues.high.length) {
+        // 最優先タスクはユーザー操作待ちをせず次マイクロ/マクロタスクで即消化
+        cancelIdlePump();
+        idlePumpKind = 2;
+        idlePumpHandle = setTimeout(pump, 0);
+        return;
+      }
+      if (!queues.normal.length && !queues.low.length) return;
+      if (isUserBusy()) {
+        scheduleBusyResume();
+        return;
+      }
+      if (idlePumpHandle) return;
+      if (typeof requestIdleCallback === 'function') {
+        idlePumpKind = 1;
+        idlePumpHandle = requestIdleCallback(() => pump(), { timeout: 120 });
+      } else {
+        idlePumpKind = 2;
+        idlePumpHandle = setTimeout(pump, 16);
+      }
+    }
+
+    function enqueue(taskFn, opts) {
+      if (typeof taskFn !== 'function') return Promise.resolve(undefined);
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      const priority = normPrio(o.priority);
+      const key = (o.key !== undefined && o.key !== null && o.key !== '') ? String(o.key) : '';
+
+      if (key) {
+        const running = keyedActive.get(key);
+        if (running && !running.canceled) {
+          return running.promise;
+        }
+        const pending = keyedPending.get(key);
+        if (pending && !pending.canceled) {
+          if (PRIO_RANK[priority] > PRIO_RANK[pending.priority]) {
+            removeEntryFromQueue(pending);
+            pending.priority = priority;
+            queues[priority].push(pending);
+            schedulePump();
+          }
+          if (o.replaceTask) pending.taskFn = taskFn;
+          return pending.promise;
+        }
+      }
+
+      let resolveFn, rejectFn;
+      const promise = new Promise((res, rej) => { resolveFn = res; rejectFn = rej; });
+      const entry = {
+        id: ++seqCounter,
+        key,
+        priority,
+        taskFn,
+        canceled: false,
+        promise,
+        resolve: resolveFn,
+        reject: rejectFn
+      };
+      if (key) keyedPending.set(key, entry);
+      queues[priority].push(entry);
+      schedulePump();
+      return promise;
+    }
+
+    function cancel(key) {
+      if (key === undefined || key === null || key === '') return false;
+      const k = String(key);
+      let hit = false;
+      const pending = keyedPending.get(k);
+      if (pending) {
+        keyedPending.delete(k);
+        pending.canceled = true;
+        removeEntryFromQueue(pending);
+        pending.resolve(undefined);
+        hit = true;
+      }
+      const running = keyedActive.get(k);
+      if (running) {
+        running.canceled = true;
+        hit = true;
+      }
+      return hit;
+    }
+
+    function cancelWhere(predicate) {
+      if (typeof predicate !== 'function') return 0;
+      let count = 0;
+      for (const k of [...keyedPending.keys()]) {
+        if (predicate(k) && cancel(k)) count++;
+      }
+      for (const k of [...keyedActive.keys()]) {
+        if (predicate(k) && cancel(k)) count++;
+      }
+      return count;
+    }
+
+    function waitUntilIdle(maxWaitMs) {
+      if (!isUserBusy()) return Promise.resolve();
+      return new Promise(resolve => {
+        let done = false;
+        let tid = 0;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (tid) clearTimeout(tid);
+          const idx = idleWaiters.indexOf(finish);
+          if (idx >= 0) idleWaiters.splice(idx, 1);
+          resolve();
+        };
+        idleWaiters.push(finish);
+        scheduleBusyResume();
+        if (Number(maxWaitMs) > 0) {
+          tid = setTimeout(finish, Number(maxWaitMs));
+        }
+      });
+    }
+
+    async function yieldToMain(opts) {
+      const o = (opts && typeof opts === 'object') ? opts : {};
+      await new Promise(resolve => setTimeout(resolve, 0));
+      if (o.respectBusy && isUserBusy()) {
+        await waitUntilIdle(o.maxWaitMs || 600);
+      }
+    }
+
+    function stats() {
+      return {
+        active: activeCount,
+        queued: queues.high.length + queues.normal.length + queues.low.length,
+        queuedByPriority: { high: queues.high.length, normal: queues.normal.length, low: queues.low.length },
+        busy: isUserBusy()
+      };
+    }
+
+    window.TakuBgScheduler = {
+      enqueue,
+      cancel,
+      cancelWhere,
+      isUserBusy,
+      waitUntilIdle,
+      yieldToMain,
+      stats
+    };
+  })();

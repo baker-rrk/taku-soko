@@ -5,6 +5,7 @@
   let sdOpenHOs = new Set();
 let sdOpenSecs = new Set();   // 開いているアコーディオン（基本は全て閉）
   let sdHoverTimer = null, sdHoverIdx = 0, sdDragSlot = -1;
+  let sdThumbDrag = null, sdWheelCpTimer = null;
   let sdSpecSortMode = false, sdSpecAddOpen = false, sdDragSpecKey = '', sdFocusSpecKey = '', sdFocusSpecPart = '';
   const isCreateMode = () => !!sdDraft;
   const curSc = () => sdDraft || scOf(sdId);
@@ -80,25 +81,84 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
   };
   const hasCcf = () => !!(window.CCF && CCF.readProject && window.CCFModel);
   const scOf = id => appState.scenarios.find(s => s.id === id);
+  const isVirtualPath = p => /^(?:cloud-asset:|idb-asset:|doc-text:|missing-doc:|zipview:|https?:|data:|blob:)/i.test(String(p || '')) || !!(window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(p));
+  const isCloudAssetPath = p => !!(p && ((window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(p)) || /^cloud-asset:\/\//i.test(String(p))));
   const fileUrl = p => {
     if (!p) return '';
-    if (window.WebBridge && WebBridge.isAssetRef(p)) return WebBridge.peekAssetUrl(p) || '';
+    if (window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(p)) return WebBridge.peekAssetUrl(p) || '';
     if (/^(?:data:|blob:|https?:|file:)/i.test(p)) return p;
+    if (/^(?:cloud-asset|idb-asset|doc-text|missing-doc|zipview):/i.test(String(p))) return '';
     if (!IS_ELECTRON) return '';
     try { return require('url').pathToFileURL(p).href; } catch (e) { logSoft('sdFileUrl', e); return ''; }
+  };
+  const sdItemCloudRef = it => {
+    if (!it) return '';
+    if (isCloudAssetPath(it.path)) return String(it.path);
+    if (it.cloudSha) return 'cloud-asset://' + it.cloudSha + '/' + encodeURIComponent(it.origName || it.name || 'image');
+    return '';
+  };
+  const sdFallbackAttrs = it => {
+    if (!it) return '';
+    const parts = [];
+    const nm = it.name || it.origName || '';
+    if (nm) parts.push(`data-fb-name="${E(nm)}"`);
+    const du = it.dataUrl || it.thumbRef || '';
+    if (du) parts.push(`data-fb-data="${E(du)}"`);
+    if (it.path && !isCloudAssetPath(it.path)) parts.push(`data-fb-path="${E(it.path)}"`);
+    const cref = sdItemCloudRef(it);
+    if (cref) parts.push(`data-fb-cloud="${E(cref)}"`);
+    return parts.join(' ');
+  };
+  const sdAssetImgTag = (it, cls, extra) => {
+    const clsAttr = cls ? ` class="${E(cls)}"` : '';
+    const fb = sdFallbackAttrs(it);
+    const fbTail = fb ? (' ' + fb) : '';
+    const ex = extra ? (' ' + extra) : '';
+    const refSrc = String((it && (it.dataUrl || it.thumbRef)) || '');
+    const p = String((it && it.path) || '');
+    const cref = sdItemCloudRef(it);
+    const isIdb = !!(p && window.WebBridge && WebBridge.isAssetRef && WebBridge.isAssetRef(p));
+    const hasLocalReal = !!(typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && p && !isVirtualPath(p) && !(it && it.missing) && (!window.CCF || !CCF.assets || !CCF.assets.pathExistsCached || CCF.assets.pathExistsCached(p)));
+    const dataHash = refSrc.startsWith('@img:') ? refSrc.slice(5) : '';
+    const dataMissingLocally = !!(dataHash && window.hasLocalImageHash && !window.hasLocalImageHash(dataHash));
+
+    if (hasLocalReal) {
+      const fu = fileUrl(p);
+      if (fu) return `<img${clsAttr} src="${E(fu)}"${fbTail}${ex}>`;
+    }
+    if (refSrc && !(dataMissingLocally && cref && typeof window.cloudImagesReady !== 'undefined' && !window.cloudImagesReady)) {
+      return `<img${clsAttr} ${imgAttr(refSrc)}${fbTail}${ex}>`;
+    }
+    if (cref) {
+      if (window.CCF && CCF.assets && typeof CCF.assets.assetImgTag === 'function') {
+        return CCF.assets.assetImgTag(cref, cls || '', `${fb}${ex}`.trim());
+      }
+      return `<img${clsAttr} src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}" data-cloud-asset="${E(cref)}"${fbTail}${ex}>`;
+    }
+    if (isIdb) {
+      const peeked = (WebBridge.peekAssetUrl && WebBridge.peekAssetUrl(p)) || '';
+      if (peeked) return `<img${clsAttr} src="${E(peeked)}"${fbTail}${ex}>`;
+      return `<img${clsAttr} src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}" data-idb-asset="${E(p)}"${fbTail}${ex}>`;
+    }
+    if (refSrc) return `<img${clsAttr} ${imgAttr(refSrc)}${fbTail}${ex}>`;
+    return '';
   };
   const normCat = c => (window.CCFModel && CCFModel.normalizeStandardCat) ? CCFModel.normalizeStandardCat(c) : ((!c || (window.CCFModel && CCFModel.isUnclassifiedCat(c))) ? '' : String(c).trim());
   const refsOf = sc => { if (!window.CCF || !CCF.readProject) return []; try { return (CCF.readProject(String(sc.id)).refs || []).filter(r => r && r.path); } catch (e) { logSoft('sdRefs', e); return []; } };
   const roomsOf = sc => { if (!hasCcf() || !CCF.getRoomContainer) return []; try { const c = CCF.getRoomContainer(String(sc.id)); return c && Array.isArray(c.rooms) ? c.rooms : []; } catch (e) { logSoft('sdRooms', e); return []; } };
 
   function thumbStyleStr(sc) {
+    if (typeof window.cardThumbStyleStr === 'function') return window.cardThumbStyleStr(sc);
     const ts = (sc && sc.thumbSettings) || {};
     const x = clampThumbNum(sc && sc.thumbPosX !== undefined ? sc.thumbPosX : ts.posX, 0, 100, 50);
     const y = clampThumbNum(sc && sc.thumbPosY !== undefined ? sc.thumbPosY : ts.posY, 0, 100, 50);
     const z = clampThumbNum(sc && sc.thumbZoom !== undefined ? sc.thumbZoom : ts.zoom, 25, 250, 100);
     const fit = ((sc && sc.thumbFit === 'contain') || ts.fit === 'contain') ? 'contain' : 'cover';
     const useContain = fit === 'contain' || z < 100;
-    return `object-fit:${useContain ? 'contain' : 'cover'}; object-position:${x}% ${y}%; transform:scale(${(z / 100).toFixed(2)}); transform-origin:${x}% ${y}%;`;
+    if (useContain) {
+      return `object-fit:contain; object-position:50% 50%; transform:translate(${((x - 50) * 0.8).toFixed(1)}%, ${((y - 50) * 0.8).toFixed(1)}%) scale(${(z / 100).toFixed(2)}); transform-origin:50% 50%;`;
+    }
+    return `object-fit:cover; object-position:${x}% ${y}%; transform:scale(${(z / 100).toFixed(2)}); transform-origin:${x}% ${y}%;`;
   }
   function ensureCustomSpecs(sc) {
     if (!sc) return [];
@@ -114,7 +174,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
   function blockHasContent(b) {
     if (!b || typeof b !== 'object') return false;
     if (String(b.val || '').trim()) return true;
-    if (Array.isArray(b.subItems) && b.subItems.some(s => s && (String(s.title || '').trim() || String(s.val || '').trim()))) return true;
+    if (Array.isArray(b.subItems) && b.subItems.some(s => s && ((s.type === 'image' && String(s.previewUrl || '').trim()) || (s.type !== 'split' && s.type !== 'divider' && s.type !== 'image' && (String(s.title || '').trim() || String(s.val || '').trim()))))) return true;
     return false;
   }
   function isSynopsisCandidate(b) {
@@ -192,7 +252,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     return { blocks, summaryBlock, synopsisBlock, notesBlock, otherBlocks };
   }
   function renderBlockBodyHtml(b, fallbackVal) {
-    const subs = (b && Array.isArray(b.subItems)) ? b.subItems.filter(s => s && (String(s.title || '').trim() || String(s.val || '').trim())) : [];
+    const subs = (b && Array.isArray(b.subItems)) ? b.subItems.filter(s => s && (s.type === 'split' || s.type === 'divider' || (s.type === 'image' && String(s.previewUrl || '').trim()) || String(s.title || '').trim() || String(s.val || '').trim())) : [];
     const rawVal = b && b.val != null ? String(b.val) : '';
     const mainVal = rawVal.trim() ? rawVal : (subs.length === 0 ? String(fallbackVal || '') : '');
     const parts = [];
@@ -200,6 +260,18 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       parts.push(`<div class="sd-story">${linkifyTextHtml(mainVal)}</div>`);
     }
     subs.forEach(s => {
+      if (s.type === 'split' || s.type === 'divider') {
+        parts.push('<hr class="sd-subitem-split">');
+        return;
+      }
+      if (s.type === 'image') {
+        const u = String(s.previewUrl || '').trim();
+        if (u) {
+          const attr = typeof imgAttr === 'function' ? imgAttr(u) : `src="${E(typeof imgSrc === 'function' ? imgSrc(u) : u)}"`;
+          parts.push(`<div class="sd-subitem sd-subitem-img"><img ${attr} class="sd-subitem-thumb" alt=""></div>`);
+        }
+        return;
+      }
       const st = String(s.title || '').trim();
       const sv = String(s.val || '').trim();
       parts.push(`<div class="sd-subitem">${st ? `<div class="sd-subitem-title">${E(st)}</div>` : ''}${sv ? `<div class="sd-story">${linkifyTextHtml(sv)}</div>` : ''}</div>`);
@@ -284,6 +356,15 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     sc.hoverImages = clean.slice(1, 4);
     return clean;
   }
+  function stopThumbDrag() {
+    if (!sdThumbDrag) return;
+    const { wrap, onMove, onUp } = sdThumbDrag;
+    sdThumbDrag = null;
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+    window.removeEventListener('blur', onUp);
+    if (wrap && wrap.isConnected) wrap.classList.remove('is-dragging');
+  }
   function stopTrailerHover() {
     clearInterval(sdHoverTimer); sdHoverTimer = null; sdHoverIdx = 0;
     if (!sdEl) return;
@@ -296,7 +377,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       img.src = img.dataset.origSrc;
       delete img.dataset.origSrc;
     }
-    if (img && sc) img.setAttribute('style', thumbStyleStr(sc));
+    if (img && sc) img.setAttribute('style', sdSelSlot === 0 ? thumbStyleStr(sc) : '');
     if (ind && ind.dataset.total) ind.textContent = `🖼️ 1/${ind.dataset.total}`;
   }
 
@@ -446,13 +527,8 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     const links = collectScenarioLinks(sc);
     const linksHtml = links.length ? `<div class="sd-link-bar">${links.map(lk => `<a href="${E(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn">${E(lk.icon)} ${E(lk.label)}</a>`).join('')}</div>` : '';
     const imgTag = it => {
-      const refSrc = it.dataUrl || it.thumbRef || '';
-      if (refSrc) return `<img ${imgAttr(refSrc)} data-sd-zoom="${E(it.name)}" alt="${E(it.name)}" title="${E(it.name)}（クリックで拡大）" style="cursor:pointer;" loading="lazy">`;
-      if (it.path && window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(it.path)) {
-        return `<img src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}" data-cloud-asset="${E(it.path)}" data-sd-zoom="${E(it.name)}" alt="${E(it.name)}" title="${E(it.name)}（クリックで拡大）" style="cursor:pointer;" loading="lazy">`;
-      }
-      const u = !it.missing && it.path ? fileUrl(it.path) : '';
-      return u ? `<img src="${E(u)}" data-sd-zoom="${E(it.name)}" alt="${E(it.name)}" title="${E(it.name)}（クリックで拡大）" style="cursor:pointer;" loading="lazy">` : `<div class="sd-more" title="${E(it.name)}">🖼️ ${E(it.name)}</div>`;
+      const tag = sdAssetImgTag(it, '', `data-sd-zoom="${E(it.name)}" alt="${E(it.name)}" title="${E(it.name)}（クリックで拡大）" style="cursor:pointer;" loading="lazy"`);
+      return tag || `<div class="sd-more" title="${E(it.name)}">🖼️ ${E(it.name)}</div>`;
     };
     const folderHtml = [...imgGroups].map(([c, l]) => `<div class="sd-folder"><div class="sd-folder-name">📁 ${E(c)}<span>${l.length}枚</span></div><div class="sd-thumbs">${l.slice(0, 11).map(imgTag).join('')}${l.length > 11 ? `<div class="sd-more">ほか ${l.length - 11} 枚</div>` : ''}</div></div>`).join('');
     const zipHtml = zips.map(r => {
@@ -801,7 +877,8 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         </div>`
       : `<div class="sd-tags">${(sc.tags || []).map(t => `<span class="sd-tag">#${E(t)}</span>`).join('') || '<span class="sd-empty">タグなし</span>'}</div>`;
     const topSectionHtml = `<div class="sd-top"><div>
-        <div class="sd-trailer-wrap">${mainThumb ? `<img class="thumb-blur-bg" ${imgAttr(mainThumb)} alt="" aria-hidden="true" style="display:${selIdx === 0 && useBlurBg ? 'block' : 'none'};"><img class="sd-trailer${sc.spoilerBlur && !sdPeek ? ' is-spoiler-blurred' : ''}" ${imgAttr(mainThumb)} alt="トレーラー画像" style="${selIdx === 0 ? thumbStyleStr(sc) : ''}">` : '<div class="sd-trailer">🖼️</div>'}${sdHoverIndHtml}${sdPreloadHtml}${sc.spoilerBlur && mainThumb ? `<button type="button" class="sd-spoiler-peek" data-sd="toggle-peek">${sdPeek ? '🙈 隠す' : '👁️ 一時表示'}</button>` : ''}</div>
+        <div class="sd-trailer-wrap${selIdx === 0 && mainThumb ? ' is-thumb-adjustable' : ''}" title="${selIdx === 0 && mainThumb ? 'ドラッグで表示位置を調整 / ホイールでズーム調整' : ''}">${mainThumb ? `<img class="thumb-blur-bg" ${imgAttr(mainThumb)} alt="" aria-hidden="true" style="display:${selIdx === 0 && useBlurBg ? 'block' : 'none'};"><img class="sd-trailer${sc.spoilerBlur && !sdPeek ? ' is-spoiler-blurred' : ''}" ${imgAttr(mainThumb)} alt="トレーラー画像" style="${selIdx === 0 ? thumbStyleStr(sc) : ''}">` : '<div class="sd-trailer">🖼️</div>'}${sdHoverIndHtml}${sdPreloadHtml}${sc.spoilerBlur && mainThumb ? `<button type="button" class="sd-spoiler-peek" data-sd="toggle-peek">${sdPeek ? '🙈 隠す' : '👁️ 一時表示'}</button>` : ''}</div>
+        <div class="sd-thumb-preview-note">※ ホーム画面のカードと同じ 16:9 枠でプレビュー中</div>
         ${thumbCfgHtml}
       </div>
       <div class="sd-main">
@@ -847,15 +924,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           const refSrc = it.dataUrl || it.thumbRef || '';
           let thumbHtml = '';
           if (it.type === 'image') {
-            if (refSrc) thumbHtml = `<img class="sd-common-thumb" ${imgAttr(refSrc)} alt="${E(it.name || '')}" loading="lazy">`;
-            else if (it.path && window.CloudSync && CloudSync.isCloudAssetRef && CloudSync.isCloudAssetRef(it.path)) {
-              thumbHtml = `<img class="sd-common-thumb" src="${typeof PLACEHOLDER !== 'undefined' ? PLACEHOLDER : ''}" data-cloud-asset="${E(it.path)}" alt="${E(it.name || '')}" loading="lazy">`;
-            } else if (!it.missing && it.path) {
-              const u = fileUrl(it.path);
-              thumbHtml = u ? `<img class="sd-common-thumb" src="${E(u)}" alt="${E(it.name || '')}" loading="lazy">` : '<div class="sd-common-ico">🖼️</div>';
-            } else {
-              thumbHtml = '<div class="sd-common-ico">🖼️</div>';
-            }
+            thumbHtml = sdAssetImgTag(it, 'sd-common-thumb', `alt="${E(it.name || '')}" loading="lazy"`) || '<div class="sd-common-ico">🖼️</div>';
           } else {
             const ico = it.type === 'audio' ? '🎵' : it.type === 'video' ? '🎬' : '📄';
             thumbHtml = `<div class="sd-common-ico">${ico}</div>`;
@@ -889,7 +958,12 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     }
   }
   async function fillCloudAssets() {
-    if (!sdEl || !window.CloudSync || !CloudSync.readCloudAssetBytes) return;
+    if (!sdEl) return;
+    if (window.CCF && CCF.assets && typeof CCF.assets.fillCloudAssetsIn === 'function') {
+      await CCF.assets.fillCloudAssetsIn(sdEl);
+      return;
+    }
+    if (!window.CloudSync || !CloudSync.readCloudAssetBytes) return;
     for (const img of sdEl.querySelectorAll('img[data-cloud-asset]')) {
       const ref = img.dataset.cloudAsset;
       if (!ref) continue;
@@ -900,8 +974,14 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           const mime = (window.WebBridge && parsed && WebBridge.mimeFromName(parsed.name)) || 'image/webp';
           img.src = URL.createObjectURL(new Blob([u8], { type: mime }));
           img.removeAttribute('data-cloud-asset');
+        } else if (!u8 && sdEl && document.body.contains(img) && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+          window.TakuImgSelfHeal.handleError(img);
         }
-      } catch (_) {}
+      } catch (_) {
+        if (sdEl && document.body.contains(img) && window.TakuImgSelfHeal && typeof window.TakuImgSelfHeal.handleError === 'function') {
+          window.TakuImgSelfHeal.handleError(img);
+        }
+      }
     }
   }
   function refreshDraftTagsUi() {
@@ -1018,7 +1098,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       inp.value = next;
     }
     if (next === orig) return true;
-    if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目を編集');
+    if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目を編集', { scenarioId: sc.id });
     if (cidLabel) {
       cs.label = next;
     } else {
@@ -1037,6 +1117,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     syncScenarioBlocksAndPublic(sc);
     if (!isCreate) {
       sc.detailEdited = true;
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
       if (typeof saveState === 'function') saveState();
       if (typeof window.patchScenarioDBCard === 'function') window.patchScenarioDBCard(sc.id);
@@ -1068,7 +1149,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       restoreSystemSelect();
       return;
     }
-    if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('基本情報を編集');
+    if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('基本情報を編集', { scenarioId: sc.id });
     if (STD_SPEC_LABELS[field]) {
       const prevFull = specFullVal(sc, field);
       const nextFull = next ? mergeFirstLine(prevFull, next) : '';
@@ -1082,6 +1163,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       });
     } else {
       sc[field] = next;
+      if (field === 'title' && !isCreate) sc.titleEdited = true;
       if (field === 'author' && next) {
         const dl = sdEl.querySelector('#sdAuthorSuggestList');
         if (dl && ![...dl.options].some(o => o.value === next)) {
@@ -1110,6 +1192,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     restoreSystemSelect();
     if (!isCreate) {
       sc.detailEdited = true;
+      if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
       if (typeof saveState === 'function') saveState();
       if (typeof window.patchScenarioDBCard === 'function') window.patchScenarioDBCard(sc.id, { field });
@@ -1119,7 +1202,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       toast('✅ 保存しました');
     }
   }
-  function closeDetail() { stopTrailerHover(); if (!sdEl) return; document.removeEventListener('keydown', onKey, true); sdEl.remove(); sdEl = null; sdId = null; sdDraft = null; sdTagPickerOpen = false; }
+  function closeDetail() { stopThumbDrag(); stopTrailerHover(); clearTimeout(sdWheelCpTimer); sdWheelCpTimer = null; if (!sdEl) return; document.removeEventListener('keydown', onKey, true); sdEl.remove(); sdEl = null; sdId = null; sdDraft = null; sdTagPickerOpen = false; if (typeof window !== 'undefined') window.__openScenarioDetailId = ''; }
   function onKey(e) {
     if (e.key === 'Escape' && sdEl) {
       const act = document.activeElement;
@@ -1166,6 +1249,11 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
   }
   window.addEventListener('ccf-refs-changed', () => { if (sdEl && !sdDraft) render(true); });   // 登録素材モーダルでの変更を反映
   window.addEventListener('cloud-cache-changed', e => { if (sdEl && !sdDraft && (!e.detail || !e.detail.scenarioId || String(e.detail.scenarioId) === String(sdId))) render(true); });
+  window.addEventListener('ccf-local-scan-updated', e => {
+    if (!sdEl || sdDraft) return;
+    const keys = e && e.detail && Array.isArray(e.detail.keys) ? e.detail.keys : [];
+    if (!keys.length || (sdId != null && keys.includes(String(sdId)))) render(true);
+  });
 
   function openScenarioHistoryTagModal(scId) {
     const sc = scOf(scId); if (!sc) return;
@@ -1338,6 +1426,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       act.append(
         mkBtn('', 'キャンセル', close),
         mkBtn('primary', '💾 変更を保存', () => {
+          if (window.AppHistory) window.AppHistory.checkpoint('投稿状態・タグを更新', { scenarioId: sc.id });
           const tagList = [...tags];
           chItems.forEach(([cid]) => {
             const was = (sc.postedChannels || []).includes(cid), now = posted.has(cid);
@@ -1350,6 +1439,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           });
           sc.tags = tagList;
           if (derivedAutoTags !== null) sc.autoTags = derivedAutoTags;
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           close();
           if (typeof saveState === 'function') saveState();
           if (typeof renderDBView === 'function') renderDBView();
@@ -1372,7 +1462,149 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     const o = opts || {};
     const m = el.querySelector('.sd-modal');
     if (m) m.focus();
-    el.addEventListener('mousedown', e => { if (e.target === el) closeDetail(); });
+    const syncThumbSettings = sc => {
+      const posX = clampThumbNum(sc.thumbPosX, 0, 100, 50);
+      const posY = clampThumbNum(sc.thumbPosY, 0, 100, 50);
+      const zoom = clampThumbNum(sc.thumbZoom, 25, 250, 100);
+      const fit = sc.thumbFit === 'contain' ? 'contain' : 'cover';
+      sc.thumbPosX = posX;
+      sc.thumbPosY = posY;
+      sc.thumbZoom = zoom;
+      sc.thumbFit = fit;
+      sc.thumbSettings = { posX, posY, zoom, fit, spoilerBlur: !!sc.spoilerBlur };
+      return sc.thumbSettings;
+    };
+    const applyThumbPreview = sc => {
+      const tsNow = syncThumbSettings(sc);
+      const setCtrl = (key, val) => {
+        const inp = el.querySelector(`[data-sd-range="${key}"]`);
+        if (inp && Number(inp.value) !== val) inp.value = String(val);
+        const valEl = el.querySelector(`[data-sd-val="${key}"]`);
+        if (valEl) valEl.textContent = val + '%';
+      };
+      setCtrl('thumbPosX', tsNow.posX);
+      setCtrl('thumbPosY', tsNow.posY);
+      setCtrl('thumbZoom', tsNow.zoom);
+      const styleStr = thumbStyleStr(sc);
+      const useBlur = sdSelSlot === 0 && (tsNow.fit === 'contain' || tsNow.zoom < 100);
+      const img = el.querySelector('.sd-trailer-wrap img.sd-trailer');
+      if (img && sdSelSlot === 0) img.setAttribute('style', styleStr);
+      const blurBg = el.querySelector('.sd-trailer-wrap img.thumb-blur-bg');
+      if (blurBg) blurBg.style.display = useBlur ? 'block' : 'none';
+      if (!isCreateMode()) {
+        const sidStr = String(sc.id);
+        const sidEsc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(sidStr) : sidStr.replace(/"/g, '\\"');
+        const cardEl = document.querySelector(`#dbCardContainer .scenario-db-card[data-sid="${sidEsc}"]`);
+        if (cardEl) {
+          const cardImg = cardEl.querySelector('.scenario-card-thumb');
+          const cardBlur = cardEl.querySelector('.thumb-blur-bg');
+          const needBlur = tsNow.fit === 'contain' || tsNow.zoom < 100;
+          if (!!cardBlur !== needBlur && typeof window.patchScenarioDBCard === 'function') {
+            window.patchScenarioDBCard(sc.id, { field: 'thumb' });
+          } else if (cardImg) {
+            cardImg.setAttribute('style', styleStr);
+          }
+        }
+      }
+    };
+    const scheduleThumbSave = () => {
+      if (isCreateMode()) return;
+      clearTimeout(sdRangeTimer);
+      sdRangeTimer = setTimeout(() => {
+        const scNow = curSc();
+        if (scNow && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(scNow.id);
+        saveState(true);
+        if (scNow && typeof window.patchScenarioDBCard === 'function') window.patchScenarioDBCard(scNow.id, { field: 'thumb' });
+        else if (typeof renderDBView === 'function') renderDBView();
+      }, 180);
+    };
+    el.addEventListener('mousedown', e => {
+      if (e.target === el) { closeDetail(); return; }
+      if (e.button !== 0 || sdSelSlot !== 0) return;
+      const wrap = e.target.closest && e.target.closest('.sd-trailer-wrap');
+      if (!wrap || e.target.closest('.sd-spoiler-peek, button')) return;
+      const sc = curSc();
+      if (!sc || !wrap.querySelector('img.sd-trailer')) return;
+      e.preventDefault();
+      stopThumbDrag();
+      stopTrailerHover();
+      const tsNow = syncThumbSettings(sc);
+      wrap.classList.add('is-dragging');
+      const dragState = {
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        startPosX: tsNow.posX,
+        startPosY: tsNow.posY,
+        moved: false
+      };
+      const onMove = mv => {
+        const scNow = curSc();
+        if (!scNow || !sdEl || !wrap.isConnected) { stopThumbDrag(); return; }
+        const dx = mv.clientX - dragState.startClientX;
+        const dy = mv.clientY - dragState.startClientY;
+        if (!dragState.moved && Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+        if (!dragState.moved) {
+          dragState.moved = true;
+          if (!isCreateMode() && window.AppHistory) {
+            window.AppHistory.checkpoint('サムネイル表示を調整', { scenarioId: scNow.id });
+          }
+        }
+        const rect = wrap.getBoundingClientRect();
+        const tsCur = syncThumbSettings(scNow);
+        const useContain = tsCur.fit === 'contain' || tsCur.zoom < 100;
+        const w = Math.max(1, rect.width);
+        const h = Math.max(1, rect.height);
+        const nextX = useContain
+          ? dragState.startPosX + (dx / (w * 0.8)) * 100
+          : dragState.startPosX - (dx / w) * 100;
+        const nextY = useContain
+          ? dragState.startPosY + (dy / (h * 0.8)) * 100
+          : dragState.startPosY - (dy / h) * 100;
+        scNow.thumbPosX = Math.max(0, Math.min(100, Math.round(nextX)));
+        scNow.thumbPosY = Math.max(0, Math.min(100, Math.round(nextY)));
+        applyThumbPreview(scNow);
+      };
+      const onUp = () => {
+        const wasMoved = dragState.moved;
+        stopThumbDrag();
+        if (wasMoved) {
+          const scNow = curSc();
+          if (scNow && !isCreateMode() && typeof window.markScenarioDirty === 'function') {
+            window.markScenarioDirty(scNow.id);
+          }
+          scheduleThumbSave();
+        }
+      };
+      sdThumbDrag = { wrap, onMove, onUp };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
+    });
+    el.addEventListener('wheel', e => {
+      if (sdSelSlot !== 0) return;
+      const wrap = e.target.closest && e.target.closest('.sd-trailer-wrap');
+      if (!wrap || !wrap.querySelector('img.sd-trailer')) return;
+      const sc = curSc();
+      if (!sc) return;
+      const step = e.deltaY < 0 ? 5 : (e.deltaY > 0 ? -5 : 0);
+      if (!step) return;
+      e.preventDefault();
+      stopTrailerHover();
+      const tsNow = syncThumbSettings(sc);
+      const nextZoom = clampThumbNum(Math.round((tsNow.zoom + step) / 5) * 5, 25, 250, 100);
+      if (nextZoom === tsNow.zoom) return;
+      if (!sdWheelCpTimer && !isCreateMode() && window.AppHistory) {
+        window.AppHistory.checkpoint('サムネイルズームを調整', { scenarioId: sc.id });
+      }
+      clearTimeout(sdWheelCpTimer);
+      sdWheelCpTimer = setTimeout(() => { sdWheelCpTimer = null; }, 450);
+      sc.thumbZoom = nextZoom;
+      applyThumbPreview(sc);
+      if (!isCreateMode() && typeof window.markScenarioDirty === 'function') {
+        window.markScenarioDirty(sc.id);
+      }
+      scheduleThumbSave();
+    }, { passive: false });
     if (!o.createMode && m) {
       const hasFiles = e => [...(e.dataTransfer && e.dataTransfer.types || [])].includes('Files');
       m.addEventListener('dragover', e => { if (!hasFiles(e)) return; e.preventDefault(); m.classList.add('sd-dropping'); });
@@ -1384,16 +1616,6 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         addMaterials(sdId, paths).catch(er => { logSoft('sdDrop', er); toast('❌ 素材を追加できませんでした：' + (er.message || er)); });
       });
     }
-    const scheduleThumbSave = () => {
-      if (isCreateMode()) return;
-      clearTimeout(sdRangeTimer);
-      sdRangeTimer = setTimeout(() => {
-        saveState(true);
-        const scNow = curSc();
-        if (scNow && typeof window.patchScenarioDBCard === 'function') window.patchScenarioDBCard(scNow.id, { field: 'thumb' });
-        else if (typeof renderDBView === 'function') renderDBView();
-      }, 180);
-    };
     el.addEventListener('input', e => {
       const sc = curSc(); if (!sc) return;
       const r = e.target.closest && e.target.closest('[data-sd-range]');
@@ -1401,22 +1623,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         stopTrailerHover();
         const key = r.dataset.sdRange;
         sc[key] = Number(r.value);
-        sc.thumbSettings = {
-          posX: clampThumbNum(sc.thumbPosX, 0, 100, 50),
-          posY: clampThumbNum(sc.thumbPosY, 0, 100, 50),
-          zoom: clampThumbNum(sc.thumbZoom, 25, 250, 100),
-          fit: sc.thumbFit === 'contain' ? 'contain' : 'cover',
-          spoilerBlur: !!sc.spoilerBlur
-        };
-        const valEl = el.querySelector(`[data-sd-val="${key}"]`);
-        if (valEl) valEl.textContent = r.value + '%';
-        const img = el.querySelector('.sd-trailer-wrap img.sd-trailer');
-        if (img) img.setAttribute('style', thumbStyleStr(sc));
-        const blurBg = el.querySelector('.sd-trailer-wrap img.thumb-blur-bg');
-        if (blurBg) {
-          const useBlur = sdSelSlot === 0 && (sc.thumbFit === 'contain' || sc.thumbSettings.zoom < 100);
-          blurBg.style.display = useBlur ? 'block' : 'none';
-        }
+        applyThumbPreview(sc);
         scheduleThumbSave();
         return;
       }
@@ -1497,13 +1704,13 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     });
     el.addEventListener('mouseover', e => {
       const wrap = e.target.closest && e.target.closest('.sd-trailer-wrap');
-      if (!wrap || sdHoverTimer) return;
+      if (!wrap || sdHoverTimer || sdThumbDrag) return;
       const preloadImgs = [...wrap.querySelectorAll('.thumb-preload img')];
       const img = wrap.querySelector('img.sd-trailer');
       if (!img || !preloadImgs.length) return;
       const origSrc = img.src;
       const sc = curSc();
-      const origStyle = sc ? thumbStyleStr(sc) : (img.getAttribute('style') || '');
+      const origStyle = (sdSelSlot === 0 && sc) ? thumbStyleStr(sc) : (img.getAttribute('style') || '');
       img.dataset.origSrc = origSrc;
       const total = 1 + preloadImgs.length;
       const ind = wrap.querySelector('.sd-hover-ind');
@@ -1584,12 +1791,13 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           const order = ensureSpecOrder(sc);
           const fi = order.indexOf(fromKey), ti = order.indexOf(toKey);
           if (fi >= 0 && ti >= 0) {
-            if (!isCreateMode() && window.AppHistory) window.AppHistory.checkpoint('概要項目の並び順を変更');
+            if (!isCreateMode() && window.AppHistory) window.AppHistory.checkpoint('概要項目の並び順を変更', { scenarioId: sc.id });
             const [mv] = order.splice(fi, 1);
             order.splice(ti, 0, mv);
             syncScenarioBlocksAndPublic(sc);
             if (!isCreateMode()) {
               sc.detailEdited = true;
+              if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
               if (typeof saveState === 'function') saveState();
             }
             render(true);
@@ -1607,11 +1815,15 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       if (sc && from >= 0 && to >= 0 && from !== to) {
         const slots = getThumbSlots(sc);
         if (from < slots.length && to < slots.length) {
+          if (!isCreateMode() && window.AppHistory) window.AppHistory.checkpoint('サムネイル画像を並べ替え', { scenarioId: sc.id });
           const [moved] = slots.splice(from, 1);
           slots.splice(to, 0, moved);
           sdSelSlot = to;
           applyThumbSlots(sc, slots);
-          if (!isCreateMode()) { saveState(); renderDBView(); }
+          if (!isCreateMode()) {
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+            saveState(); renderDBView();
+          }
           render(true);
         }
       }
@@ -1638,7 +1850,15 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     el.addEventListener('change', async e => {
       const sc = curSc(); if (!sc) return;
       const isCreate = isCreateMode();
+      const rng = e.target.closest && e.target.closest('[data-sd-range]');
+      if (rng) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('サムネイル表示を調整', { scenarioId: sc.id });
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+        scheduleThumbSave();
+        return;
+      }
       if (e.target.id === 'sdHoverFileInput' && e.target.files && e.target.files.length) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('ホバー画像を追加', { scenarioId: sc.id });
         const slots = getThumbSlots(sc);
         for (const f of Array.from(e.target.files)) {
           if (slots.length >= 4) break;
@@ -1649,16 +1869,23 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         e.target.value = '';
         if (slots.length) sdSelSlot = slots.length - 1;
         applyThumbSlots(sc, slots);
-        if (!isCreate) { saveState(); renderDBView(); }
+        if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+          saveState(); renderDBView();
+        }
         render(true);
         return;
       }
       const chk = e.target.closest && e.target.closest('[data-sd-chk="spoilerBlur"]');
       if (chk) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('ネタバレ防止ぼかしを切替', { scenarioId: sc.id });
         sc.spoilerBlur = !!chk.checked;
         applyThumbSlots(sc, getThumbSlots(sc));
         if (!sc.spoilerBlur) sdPeek = false;
-        if (!isCreate) { saveState(); renderDBView(); }
+        if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+          saveState(); renderDBView();
+        }
         render(true);
         return;
       }
@@ -1675,7 +1902,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         }
         const next = String(sysSel.value || '').trim();
         if (next !== specFirstLine(sc, 'system')) {
-          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('基本情報を編集');
+          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('基本情報を編集', { scenarioId: sc.id });
           const prevFull = specFullVal(sc, 'system');
           const nextFull = next ? mergeFirstLine(prevFull, next) : '';
           sc.system = nextFull;
@@ -1702,6 +1929,9 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
             }
           }
           if (!isCreate) {
+            sc.detailEdited = true;
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+            if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
             if (typeof saveState === 'function') saveState();
             if (typeof renderDBView === 'function') renderDBView();
             if (typeof renderSidebarTags === 'function') renderSidebarTags();
@@ -1713,8 +1943,10 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       }
       const pf = e.target.closest && e.target.closest('[data-sd-field="playStatus"]');
       if (pf) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('プレイ状況を変更', { scenarioId: sc.id });
         sc.playStatus = normalizePlayStatus(pf.value);
         if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState(); renderDBView();
           const info = PLAY_STATUS_MAP[sc.playStatus];
           toast(`プレイ状況を「${info ? info.label : '未設定'}」に変更しました`);
@@ -1854,9 +2086,11 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         finalSc.shopUrl = String(finalSc.shopUrl || '').trim();
         finalSc.createdAt = Date.now();
         finalSc.updatedAt = Date.now();
+        finalSc._detailHydrated = true;
         syncScenarioBlocksAndPublic(finalSc);
         if (typeof syncDerivedTagsFromFields === 'function') syncDerivedTagsFromFields(finalSc);
         appState.scenarios.push(finalSc);
+        if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(finalSc.id);
         if (typeof saveState === 'function') saveState();
         if (typeof populateScenarioDBSelect === 'function') populateScenarioDBSelect();
         if (typeof renderDBView === 'function') renderDBView();
@@ -1915,9 +2149,11 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         return;
       }
       if (k === 'thumb-fit' && sc) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('サムネイル表示設定を変更', { scenarioId: sc.id });
         sc.thumbFit = b.dataset.fit === 'contain' ? 'contain' : 'cover';
         applyThumbSlots(sc, getThumbSlots(sc));
         if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState();
           if (typeof window.patchScenarioDBCard === 'function') window.patchScenarioDBCard(sc.id, { field: 'thumb' });
           else if (typeof renderDBView === 'function') renderDBView();
@@ -1925,9 +2161,11 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         render(true); return;
       }
       if (k === 'thumb-reset' && sc) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('サムネイル位置をリセット', { scenarioId: sc.id });
         sc.thumbPosX = 50; sc.thumbPosY = 50; sc.thumbZoom = 100; sc.thumbFit = 'cover';
         applyThumbSlots(sc, getThumbSlots(sc));
         if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState();
           if (typeof window.patchScenarioDBCard === 'function') window.patchScenarioDBCard(sc.id, { field: 'thumb' });
           else if (typeof renderDBView === 'function') renderDBView();
@@ -1946,7 +2184,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         const idx = Number(b.dataset.presetIdx);
         const preset = SPEC_PRESETS[idx];
         if (!preset) return;
-        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目を追加');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目を追加', { scenarioId: sc.id });
         const order = ensureSpecOrder(sc);
         if (preset.kind === 'std') {
           insertIntoOrderSmart(order, preset.key);
@@ -1964,6 +2202,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         syncScenarioBlocksAndPublic(sc);
         if (!isCreate) {
           sc.detailEdited = true;
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
           if (typeof saveState === 'function') saveState();
         }
@@ -1977,11 +2216,12 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         const idx = order.indexOf(key);
         const targetIdx = k === 'spec-move-prev' ? idx - 1 : idx + 1;
         if (idx >= 0 && targetIdx >= 0 && targetIdx < order.length) {
-          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目の並び順を変更');
+          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目の並び順を変更', { scenarioId: sc.id });
           [order[idx], order[targetIdx]] = [order[targetIdx], order[idx]];
           syncScenarioBlocksAndPublic(sc);
           if (!isCreate) {
             sc.detailEdited = true;
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
             if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
             if (typeof saveState === 'function') saveState();
           }
@@ -1992,18 +2232,30 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       if (k === 'spec-del' && sc) {
         const key = b.dataset.specKey;
         if (!key || CORE_SPEC_KEYS.includes(key)) return;
-        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目を削除');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要項目を削除', { scenarioId: sc.id });
         const order = ensureSpecOrder(sc);
         sc.specOrder = order.filter(x => x !== key);
-        if (key.startsWith('custom:')) {
-          const cid = key.slice(7);
+        const isCustom = key.startsWith('custom:');
+        const cid = isCustom ? key.slice(7) : '';
+        if (isCustom) {
           sc.customSpecs = ensureCustomSpecs(sc).filter(c => c && c.id !== cid);
         } else if (STD_SPEC_LABELS[key]) {
           sc[key] = '';
         }
+        [sc.fullBlockData, sc.publicBlocks].forEach(arr => {
+          if (!Array.isArray(arr)) return;
+          const sum = arr.find(blk => blk && blk.type === 'summary_container' && Array.isArray(blk.items));
+          if (!sum) return;
+          sum.items = sum.items.filter(it => {
+            if (!it) return false;
+            if (isCustom) return it.customId !== cid;
+            return it.field !== key && it.keyName !== STD_SPEC_LABELS[key];
+          });
+        });
         syncScenarioBlocksAndPublic(sc);
         if (!isCreate) {
           sc.detailEdited = true;
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
           if (typeof saveState === 'function') saveState();
           if (typeof renderDBView === 'function') renderDBView();
@@ -2014,16 +2266,23 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       if (k === 'hover-del' && sc) {
         const idx = Number(b.dataset.idx);
         const slots = getThumbSlots(sc);
+        if (!isCreate && idx >= 0 && idx < slots.length && window.AppHistory) {
+          window.AppHistory.checkpoint('サムネイル画像を削除', { scenarioId: sc.id });
+        }
         if (idx >= 0 && idx < slots.length) slots.splice(idx, 1);
         sdSelSlot = slots.length ? Math.max(0, Math.min(idx, slots.length - 1)) : 0;
         applyThumbSlots(sc, slots);
-        if (!isCreate) { saveState(); renderDBView(); }
+        if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+          saveState(); renderDBView();
+        }
         render(true); return;
       }
       if ((k === 'slot-left' || k === 'slot-right' || k === 'slot-main') && sc) {
         const idx = Number(b.dataset.idx);
         const slots = getThumbSlots(sc);
         if (idx < 0 || idx >= slots.length) return;
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('サムネイル画像を並べ替え', { scenarioId: sc.id });
         if (k === 'slot-left' && idx > 0) {
           [slots[idx - 1], slots[idx]] = [slots[idx], slots[idx - 1]];
           sdSelSlot = idx - 1;
@@ -2036,7 +2295,10 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           sdSelSlot = 0;
         }
         applyThumbSlots(sc, slots);
-        if (!isCreate) { saveState(); renderDBView(); }
+        if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+          saveState(); renderDBView();
+        }
         render(true); return;
       }
       if (k === 'hover-pick-file') {
@@ -2048,10 +2310,14 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         if (url) {
           const slots = getThumbSlots(sc);
           if (slots.length < 4 && !slots.includes(url)) {
+            if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('サムネイル画像を追加', { scenarioId: sc.id });
             slots.push(url);
             sdSelSlot = slots.length - 1;
             applyThumbSlots(sc, slots);
-            if (!isCreate) { saveState(); renderDBView(); }
+            if (!isCreate) {
+              if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+              saveState(); renderDBView();
+            }
             render(true);
           }
         }
@@ -2063,17 +2329,25 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         if (!safeUrl(url)) return toast('有効な http(s):// 画像URLを入力してください');
         const slots = getThumbSlots(sc);
         if (slots.length < 4 && !slots.includes(url)) {
+          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('サムネイル画像を追加', { scenarioId: sc.id });
           slots.push(url);
           sdSelSlot = slots.length - 1;
           applyThumbSlots(sc, slots);
-          if (!isCreate) { saveState(); renderDBView(); }
+          if (!isCreate) {
+            if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+            saveState(); renderDBView();
+          }
           render(true);
         }
         return;
       }
       if (k === 'toggle-fav' && sc) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('お気に入りを切替', { scenarioId: sc.id });
         sc.favorite = !sc.favorite;
-        if (!isCreate) { saveState(); renderDBView(); }
+        if (!isCreate) {
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+          saveState(); renderDBView();
+        }
         render(true);
         return;
       }
@@ -2086,7 +2360,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       if (k === 'trailer-save' && sc) {
         const ta = el.querySelector('#sdEditTrailerArea');
         if (ta) {
-          if (window.AppHistory) window.AppHistory.checkpoint('トレーラー・キャッチコピーを編集');
+          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('トレーラー・キャッチコピーを編集', { scenarioId: sc.id });
           sc.trailer = ta.value;
         }
         sc.detailEdited = true;
@@ -2094,18 +2368,20 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           const topTr = document.getElementById('topTrailer');
           if (topTr) { topTr.value = sc.trailer; if (typeof renderPreview === 'function') renderPreview(); }
         }
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         sdEditTrailer = false; saveState(); render(true); renderDBView();
         toast('✅ トレーラー・キャッチコピーを保存しました');
         return;
       }
       if (k === 'trailer-clear' && sc) {
-        if (window.AppHistory) window.AppHistory.checkpoint('トレーラー・キャッチコピーをクリア');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('トレーラー・キャッチコピーをクリア', { scenarioId: sc.id });
         sc.trailer = '';
         sc.detailEdited = true;
         if (typeof currentScenarioId !== 'undefined' && String(currentScenarioId) === String(sc.id) && !window.__editingScenario) {
           const topTr = document.getElementById('topTrailer');
           if (topTr) { topTr.value = ''; if (typeof renderPreview === 'function') renderPreview(); }
         }
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         sdEditTrailer = false; saveState(); render(true); renderDBView();
         toast('🧹 トレーラー・キャッチコピーをクリアしました');
         return;
@@ -2121,12 +2397,16 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         const ta = el.querySelector('#sdEditSynopsisArea');
         const nextHeading = (hInp && hInp.value.trim()) ? hInp.value.trim() : 'あらすじ';
         const nextVal = ta ? ta.value : '';
-        if (window.AppHistory) window.AppHistory.checkpoint('あらすじを編集');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('あらすじを編集', { scenarioId: sc.id });
         const { blocks, synopsisBlock } = classifyScenarioPublicBlocks(sc);
         if (synopsisBlock) {
           synopsisBlock.keyName = nextHeading;
           synopsisBlock.label = nextHeading;
           synopsisBlock.val = nextVal;
+          if (Array.isArray(sc.publicBlocks)) {
+            const pubSyn = sc.publicBlocks.find(x => x && ((synopsisBlock.id && String(x.id) === String(synopsisBlock.id)) || isSynopsisCandidate(x)));
+            if (pubSyn) { pubSyn.keyName = nextHeading; pubSyn.label = nextHeading; pubSyn.val = nextVal; }
+          }
         } else {
           const sumIdx = blocks.findIndex(x => x && x.type === 'summary_container');
           const newBlk = { id: 'intro', type: 'textarea', label: nextHeading, keyName: nextHeading, val: nextVal, sectionType: 'standalone', collapsed: true, isCustom: true, decorStyle: 'default' };
@@ -2136,20 +2416,29 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         if ('synopsis' in sc) sc.synopsis = nextVal;
         sc.detailEdited = true;
         syncScenarioBlocksAndPublic(sc);
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         sdEditSynopsis = false; saveState(); render(true); renderDBView();
         toast('✅ あらすじを保存しました');
         return;
       }
       if (k === 'synopsis-clear' && sc) {
-        if (window.AppHistory) window.AppHistory.checkpoint('あらすじをクリア');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('あらすじをクリア', { scenarioId: sc.id });
         const { synopsisBlock } = classifyScenarioPublicBlocks(sc);
         if (synopsisBlock) {
           synopsisBlock.val = '';
           if (Array.isArray(synopsisBlock.subItems)) synopsisBlock.subItems = [];
+          if (Array.isArray(sc.publicBlocks)) {
+            const pubSyn = sc.publicBlocks.find(x => x && ((synopsisBlock.id && String(x.id) === String(synopsisBlock.id)) || isSynopsisCandidate(x)));
+            if (pubSyn) {
+              pubSyn.val = '';
+              if (Array.isArray(pubSyn.subItems)) pubSyn.subItems = [];
+            }
+          }
         }
         if ('synopsis' in sc) sc.synopsis = '';
         sc.detailEdited = true;
         syncScenarioBlocksAndPublic(sc);
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         sdEditSynopsis = false; saveState(); render(true); renderDBView();
         toast('🧹 あらすじをクリアしました');
         return;
@@ -2162,17 +2451,24 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       if (k === 'freetext-cancel') { sdEditFreeText = false; render(true); return; }
       if (k === 'freetext-save' && sc) {
         const ta = el.querySelector('#sdEditFreeTextArea');
-        if (window.AppHistory) window.AppHistory.checkpoint('概要自由記述を編集');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('概要自由記述を編集', { scenarioId: sc.id });
         const { summaryBlock } = classifyScenarioPublicBlocks(sc);
-        if (summaryBlock && ta) summaryBlock.freeText = ta.value;
+        if (summaryBlock && ta) {
+          summaryBlock.freeText = ta.value;
+          if (Array.isArray(sc.publicBlocks)) {
+            const pubSum = sc.publicBlocks.find(x => x && x.type === 'summary_container');
+            if (pubSum) pubSum.freeText = ta.value;
+          }
+        }
         sc.detailEdited = true;
         syncScenarioBlocksAndPublic(sc);
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         sdEditFreeText = false; saveState(); render(true); renderDBView();
         toast('✅ 概要枠・自由記述を保存しました');
         return;
       }
       if (k === 'pubblock-add' && sc) {
-        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('公開ブロックを追加');
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('公開ブロックを追加', { scenarioId: sc.id });
         const blocks = ensureDetailBlocksSynced(sc);
         const bid = 'custom_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5);
         blocks.push({ id: bid, type: 'textarea', label: '自由項目', keyName: '自由項目', val: '', sectionType: 'standalone', collapsed: true, isCustom: true, decorStyle: 'default' });
@@ -2185,6 +2481,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         } else {
           sdEditBlockId = bid;
           sc.detailEdited = true;
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState(); render(true);
           const inp = el.querySelector('#sdEditPubBlockKey');
           if (inp) { inp.focus(); if (inp.select) inp.select(); }
@@ -2206,13 +2503,23 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         const blocks = ensureDetailBlocksSynced(sc);
         const blk = blocks.find(x => x && String(x.id) === bid);
         if (blk) {
-          if (window.AppHistory) window.AppHistory.checkpoint('公開ブロックを編集');
+          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('公開ブロックを編集', { scenarioId: sc.id });
+          const oldHeading = blockHeadingOf(blk);
           const nextK = (kInp && kInp.value.trim()) ? kInp.value.trim() : '自由項目';
           blk.keyName = nextK;
           blk.label = nextK;
           if (vInp) blk.val = vInp.value;
+          if (Array.isArray(sc.publicBlocks)) {
+            const pubBlk = sc.publicBlocks.find(x => x && ((bid && String(x.id) === bid) || (oldHeading && x.type !== 'summary_container' && blockHeadingOf(x) === oldHeading)));
+            if (pubBlk) {
+              pubBlk.keyName = nextK;
+              pubBlk.label = nextK;
+              if (vInp) pubBlk.val = vInp.value;
+            }
+          }
           sc.detailEdited = true;
           syncScenarioBlocksAndPublic(sc);
+          if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState(); renderDBView();
           toast('✅ 公開ブロックを保存しました');
         }
@@ -2224,14 +2531,31 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         const blocks = ensureDetailBlocksSynced(sc);
         const blk = blocks.find(x => x && String(x.id) === bid);
         if (!blk) return;
-        const hTitle = blockHeadingOf(blk) || '自由項目';
+        const rawHeading = blockHeadingOf(blk);
+        const hTitle = rawHeading || '自由項目';
         if (!isCreate && !(await appConfirm(`公開ブロック「${hTitle}」を削除しますか？`, { okText: '削除', danger: true }))) return;
-        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('公開ブロックを削除');
-        sc.fullBlockData = blocks.filter(x => x && String(x.id) !== bid);
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('公開ブロックを削除', { scenarioId: sc.id });
+        const survivingIds = new Set(blocks.filter(x => x && x !== blk && (!bid || String(x.id) !== bid) && x.id != null && String(x.id) !== '').map(x => String(x.id)));
+        const isTargetBlock = x => {
+          if (!x || typeof x !== 'object') return false;
+          if (x === blk) return true;
+          if (bid && x.id != null && String(x.id) !== '' && String(x.id) === bid) return true;
+          if (x.type === 'summary_container') return false;
+          const xid = x.id != null ? String(x.id) : '';
+          if (xid && survivingIds.has(xid)) return false;
+          if (rawHeading && blockHeadingOf(x) === rawHeading) return true;
+          if (!rawHeading && x.type === blk.type && String(x.val || '') === String(blk.val || '')) return true;
+          return false;
+        };
+        sc.fullBlockData = blocks.filter(x => x && !isTargetBlock(x));
+        if (Array.isArray(sc.publicBlocks)) {
+          sc.publicBlocks = sc.publicBlocks.filter(x => x && !isTargetBlock(x));
+        }
         if (sdEditBlockId === bid) sdEditBlockId = '';
         syncScenarioBlocksAndPublic(sc);
         if (!isCreate) {
           sc.detailEdited = true;
+          if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState(); renderDBView();
           toast('🗑️ 公開ブロックを削除しました');
         }
@@ -2265,7 +2589,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         const hi = Number(b.dataset.hoIdx);
         const ho = sc.secretHOs && sc.secretHOs[hi];
         if (ho) {
-          if (window.AppHistory) window.AppHistory.checkpoint('秘匿HOを編集');
+          if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('秘匿HOを編集', { scenarioId: sc.id });
           const nmInp = el.querySelector(`#sdEditHoName_${hi}`);
           const bdInp = el.querySelector(`#sdEditHoBody_${hi}`);
           if (nmInp && nmInp.value.trim()) ho.name = nmInp.value.trim();
@@ -2285,6 +2609,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           }
           sc.detailEdited = true;
           syncScenarioBlocksAndPublic(sc);
+          if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
           saveState(); renderDBView();
           toast('✅ 秘匿HOを保存しました');
         }
@@ -2294,10 +2619,19 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       if (k === 'notes-edit-toggle') { sdEditNotes = !sdEditNotes; render(true); return; }
       if (k === 'notes-cancel') { sdEditNotes = false; render(true); return; }
       if (k === 'notes-save' && sc) {
+        if (!isCreate && window.AppHistory) window.AppHistory.checkpoint('メモ・URLを保存', { scenarioId: sc.id });
         const su = el.querySelector('#sdEditShopUrl'), na = el.querySelector('#sdEditNotesArea');
         if (su) sc.shopUrl = su.value.trim();
-        if (na) sc.notes = na.value;
+        if (na) {
+          sc.notes = na.value;
+          if (Array.isArray(sc.publicBlocks)) {
+            const pubNotes = sc.publicBlocks.find(x => isNotesCandidate(x));
+            if (pubNotes) pubNotes.val = sc.notes;
+          }
+        }
+        sc.detailEdited = true;
         syncScenarioBlocksAndPublic(sc);
+        if (!isCreate && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
         sdEditNotes = false; saveState(); render(true); renderDBView();
         toast('✅ メモ・URLを保存しました');
         return;
@@ -2384,11 +2718,18 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
 
   window.openScenarioDetail = async function (id) {
     const targetSc = scOf(id);
-    if (!targetSc) return; closeDetail(); sdDraft = null; sdTagPickerOpen = false; sdId = id; sdPeek = false; sdSelSlot = 0; sdEditNotes = false; sdEditTrailer = false; sdEditSynopsis = false; sdEditFreeText = false; sdEditBlockId = ''; sdEditHoIdx = -1; sdOpenHOs = new Set(); sdOpenSecs = new Set(); sdSpecSortMode = false; sdSpecAddOpen = false; sdDragSpecKey = '';
+    if (!targetSc) return;
+    if (typeof window.ensureScenarioHydrated === 'function') {
+      try { await window.ensureScenarioHydrated(id); } catch (e) { logSoft('openScenarioDetail.hydrate', e); }
+    }
+    closeDetail(); sdDraft = null; sdTagPickerOpen = false; sdId = id; if (typeof window !== 'undefined') window.__openScenarioDetailId = String(id); sdPeek = false; sdSelSlot = 0; sdEditNotes = false; sdEditTrailer = false; sdEditSynopsis = false; sdEditFreeText = false; sdEditBlockId = ''; sdEditHoIdx = -1; sdOpenHOs = new Set(); sdOpenSecs = new Set(); sdSpecSortMode = false; sdSpecAddOpen = false; sdDragSpecKey = '';
     sdEl = document.createElement('div'); sdEl.className = 'sd-overlay'; sdEl.setAttribute('role', 'dialog'); sdEl.setAttribute('aria-modal', 'true');
     sdEl.innerHTML = `<div class="sd-modal" tabindex="-1"><div class="sd-head"><h2></h2><button type="button" class="btn btn-secondary" data-sd="close" aria-label="閉じる">✕ 閉じる</button></div><div class="sd-body"></div>
       <div class="sd-actions"><button type="button" class="sd-btn" data-sd="edit">📝 Discord投稿・編集画面で開く</button><button type="button" class="sd-btn" data-sd="ccf">🎲 セッション準備で開く</button><button type="button" class="sd-btn" data-sd="assets">🗗 登録素材・ギャラリー整理</button><button type="button" class="sd-btn" data-sd="history">📜 投稿履歴・タグ管理</button></div></div>`;
     document.body.appendChild(sdEl); render(false); document.addEventListener('keydown', onKey, true);
+    if (typeof IS_ELECTRON !== 'undefined' && IS_ELECTRON && window.CCF && CCF.assets && typeof CCF.assets.getScenarioLocalFileMapAsync === 'function') {
+      void CCF.assets.getScenarioLocalFileMapAsync(String(id), targetSc);
+    }
     if (window.CloudSync && typeof CloudSync.ensureScenarioAssetsCached === 'function') {
       void CloudSync.ensureScenarioAssetsCached(String(id), { showProgress: false });
     }
@@ -2474,6 +2815,9 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
   /** ドロップされたパスを、このシナリオの素材として登録（画像→シナリオ登録素材／PDF・BGM・ZIP→絶対パス参照。フォルダは中身を振り分け） */
   async function addMaterials(id, paths) {
     const sc = scOf(id); if (!sc) return;
+    if (typeof window.ensureScenarioHydrated === 'function') {
+      try { await window.ensureScenarioHydrated(id); } catch (e) { logSoft('addMaterials.hydrate', e); }
+    }
     const D = window.CCF && CCF.dnd, refs = [], docs = [], imgsToAdd = []; let skipped = 0, capped = false;
     const isDocName = n => /\.(pdf|txt|html?|md|docx?)$/i.test(String(n || ''));
     sc.imageCategories = sanitizeCats(sc.imageCategories, DEFAULT_SCENARIO_CATS); if (!Array.isArray(sc.images)) sc.images = [];
@@ -2502,39 +2846,54 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
     if (imgsToAdd.length > 300) { imgsToAdd.length = 300; capped = true; }
     let nImg = 0, nDoc = 0;
     const isUncls = c => !c || c === '未分類' || c === '(未分類)';
-    if (window.AppHistory && (imgsToAdd.length || refs.length || docs.length)) window.AppHistory.checkpoint('素材を追加');
-    for (const it of imgsToAdd) {
-      try {
-        const nc = normCat(it.category);
-        const cat = nc ? (addCategory(sc.imageCategories, nc) || nc) : '';
-        const dataUrl = await dataUrlFromPath(it.path, it.name);
-        const dupIdx = (sc.images || []).findIndex(x => x && ((x.origName || x.name || '').toLowerCase() === it.name.toLowerCase()));
-        if (dupIdx >= 0) {
-          const old = sc.images[dupIdx];
-          const betterCat = (isUncls(old.category) && !isUncls(cat)) ? cat : (old.category || cat || '');
-          if (!old.mtime || (it.mtime && it.mtime >= old.mtime)) {
-            sc.images[dupIdx] = Object.assign({}, old, { dataUrl, mtime: it.mtime || Date.now(), category: betterCat });
-          } else if (betterCat !== old.category) {
-            sc.images[dupIdx] = Object.assign({}, old, { category: betterCat });
+    const runMatBody = async () => {
+      for (const it of imgsToAdd) {
+        try {
+          const nc = normCat(it.category);
+          const cat = nc ? (addCategory(sc.imageCategories, nc) || nc) : '';
+          const dataUrl = await dataUrlFromPath(it.path, it.name);
+          const dupIdx = (sc.images || []).findIndex(x => x && ((x.origName || x.name || '').toLowerCase() === it.name.toLowerCase()));
+          if (dupIdx >= 0) {
+            const old = sc.images[dupIdx];
+            const betterCat = (isUncls(old.category) && !isUncls(cat)) ? cat : (old.category || cat || '');
+            if (!old.mtime || (it.mtime && it.mtime >= old.mtime)) {
+              sc.images[dupIdx] = Object.assign({}, old, { dataUrl, mtime: it.mtime || Date.now(), category: betterCat });
+            } else if (betterCat !== old.category) {
+              sc.images[dupIdx] = Object.assign({}, old, { category: betterCat });
+            }
+          } else {
+            sc.images.push({ id: galId(), name: it.name, origName: it.name, dataUrl, category: cat, mtime: it.mtime || 0, addedAt: Date.now() });
           }
-        } else {
-          sc.images.push({ id: galId(), name: it.name, origName: it.name, dataUrl, category: cat, mtime: it.mtime || 0, addedAt: Date.now() });
-        }
-        nImg++;
-      } catch (e) { logSoft('sdImg', e); skipped++; }
+          nImg++;
+        } catch (e) { logSoft('sdImg', e); skipped++; }
+      }
+      if (docs.length) {
+        if (D && typeof D.upsertScenarioDocs === 'function') nDoc = D.upsertScenarioDocs(sc, docs);
+        else if (window.CCF && CCF.assets && typeof CCF.assets.addDocsToScenario === 'function') nDoc = CCF.assets.addDocsToScenario(sc, docs);
+        if (window.CCF && CCF.assets && typeof CCF.assets.cleanupScenarioAssets === 'function') CCF.assets.cleanupScenarioAssets(String(sc.id));
+      }
+      if (refs.length) { if (hasCcf()) CCF.withProject(String(sc.id), proj => CCFModel.addRefs(proj, refs)); else skipped += refs.length; }
+      const totalOther = refs.length + nDoc;
+      if (nImg || totalOther) {
+        sc.detailEdited = true;
+        if (typeof window.computeScenarioUsedAssetIds === 'function') sc.usedAssetIds = window.computeScenarioUsedAssetIds(sc);
+        if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+        if (typeof window.syncScenarioAssetCatalog === 'function') window.syncScenarioAssetCatalog(sc, { authoritative: true });
+        if (window.CCF && CCF.assets && typeof CCF.assets.invalidateUsage === 'function') CCF.assets.invalidateUsage();
+        if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
+        saveState();
+      }
+    };
+    const execBatch = () => (typeof window.runInSaveBatch === 'function') ? window.runInSaveBatch(runMatBody) : runMatBody();
+    if (window.AppHistory && (imgsToAdd.length || refs.length || docs.length) && typeof window.AppHistory.runTransaction === 'function') {
+      await window.AppHistory.runTransaction('素材を追加', execBatch, { scenarioId: sc.id });
+    } else {
+      if (window.AppHistory && (imgsToAdd.length || refs.length || docs.length)) window.AppHistory.checkpoint('素材を追加', { scenarioId: sc.id });
+      await execBatch();
     }
-    if (docs.length) {
-      if (D && typeof D.upsertScenarioDocs === 'function') nDoc = D.upsertScenarioDocs(sc, docs);
-      else if (window.CCF && CCF.assets && typeof CCF.assets.addDocsToScenario === 'function') nDoc = CCF.assets.addDocsToScenario(sc, docs);
-      if (window.CCF && CCF.assets && typeof CCF.assets.cleanupScenarioAssets === 'function') CCF.assets.cleanupScenarioAssets(String(sc.id));
-    }
-    if (refs.length) { if (hasCcf()) CCF.withProject(String(sc.id), proj => CCFModel.addRefs(proj, refs)); else skipped += refs.length; }
     const totalOther = refs.length + nDoc;
     if (nImg || totalOther) {
-      sc.detailEdited = true;
-      if (typeof window.syncScenarioAssetCatalog === 'function') window.syncScenarioAssetCatalog(sc, { authoritative: true });
-      if (window.CloudSync && typeof CloudSync.scheduleAutoWebSync === 'function') CloudSync.scheduleAutoWebSync(sc.id);
-      saveState(); try { renderGalleryAll(); } catch (e) { logSoft('sdGal', e); } try { if (CCF.library && CCF.S.ready) CCF.library.render(); } catch (e) { logSoft('sdLib', e); } try { if (CCF.assets && CCF.assets.refreshModal) CCF.assets.refreshModal(); } catch (e) { logSoft('sdAm', e); } try { renderDBView(); } catch (e) { logSoft('sdDb', e); }
+      try { renderGalleryAll(); } catch (e) { logSoft('sdGal', e); } try { if (CCF.library && CCF.S.ready) CCF.library.render(); } catch (e) { logSoft('sdLib', e); } try { if (CCF.assets && CCF.assets.refreshModal) CCF.assets.refreshModal(); } catch (e) { logSoft('sdAm', e); } try { renderDBView(); } catch (e) { logSoft('sdDb', e); }
     }
     toast(nImg || totalOther ? `✅ 素材を追加しました（画像 ${nImg}／資料・BGM・ZIP ${totalOther}）${capped ? '（画像は300枚まで）' : ''}${skipped ? '／対象外 ' + skipped : ''}` : '追加できるファイルがありませんでした（フォルダ・ZIP・PDF・BGM・画像に対応）');
     if (sdEl && sdId === id) render(true);

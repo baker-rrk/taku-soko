@@ -876,3 +876,51 @@ button.ccf-page-badge:hover { background: var(--accent-soft, rgba(88,101,242,.18
 /* ---- 4. 部屋・シーン構築カードのアクションボタン群（1行収まり） ---- */
 .ccf-scene-card-acts { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; min-width: 0; overflow-x: auto; }
 .ccf-scene-card-acts .ccf-btn { padding: 3px 7px; font-size: 0.74rem; white-space: nowrap; flex-shrink: 0; }
+
+/* ---- 5. 素材確認・拡大管理モーダル VirtualGrid ---- */
+.ccf-assets-list.is-virtual,
+.ccf-am-grid.is-virtual,
+.ccf-folder-body.is-virtual,
+.ccf-pick-ggrid.is-virtual {
+  display: block;
+}
+.ccf-assets-vgrid,
+.ccf-am-vgrid {
+  width: 100%;
+}
+.ccf-assets-list .tvg-viewport .ccf-asset-row:not(.is-zip) {
+  height: 100%;
+  box-sizing: border-box;
+  content-visibility: visible;
+  contain: layout style;
+  overflow: hidden;
+}
+.ccf-assets-list .tvg-viewport .ccf-asset-meta {
+  max-height: 22px;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
+.ccf-am-grid .tvg-viewport .ccf-am-card {
+  height: 100%;
+  box-sizing: border-box;
+  content-visibility: visible;
+  contain: layout style;
+  overflow: hidden;
+}
+.ccf-am-grid .tvg-viewport .ccf-am-card img,
+.ccf-am-grid .tvg-viewport .ccf-am-card .ccf-am-ico {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  aspect-ratio: auto;
+}
+.ccf-am-grid .tvg-viewport .ccf-am-nm,
+.ccf-am-grid .tvg-viewport .ccf-am-fdrow,
+.ccf-am-grid .tvg-viewport .ccf-am-fd {
+  flex-shrink: 0;
+}
+.ccf-am-grid .tvg-viewport .ccf-am-tags {
+  flex-shrink: 0;
+  max-height: 22px;
+  overflow: hidden;
+}

@@ -36,8 +36,13 @@
   let _idbP = null;
   function idbOpen() {
     return _idbP || (_idbP = new Promise((resolve, reject) => {
-      const req = indexedDB.open('discord_forum_tool', 3);
-      req.onupgradeneeded = () => { const d = req.result; ['kv', 'images', 'thumbs', 'assets'].forEach(n => { if (!d.objectStoreNames.contains(n)) d.createObjectStore(n); }); };
+      const req = indexedDB.open('discord_forum_tool', 4);
+      req.onupgradeneeded = () => {
+        const d = req.result;
+        ['kv', 'images', 'thumbs', 'assets', 'scenario_details'].forEach(n => {
+          if (!d.objectStoreNames.contains(n)) d.createObjectStore(n);
+        });
+      };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => { _idbP = null; reject(req.error); };
     }));
@@ -46,6 +51,40 @@
   function idbPut(store, key, val) { return idbOpen().then(db => new Promise((res, rej) => { const tx = db.transaction(store, 'readwrite'); tx.objectStore(store).put(val, key); tx.oncomplete = () => res(); tx.onerror = tx.onabort = () => rej(tx.error); })); }
   function idbDel(store, key) { return idbOpen().then(db => new Promise((res, rej) => { const tx = db.transaction(store, 'readwrite'); tx.objectStore(store).delete(key); tx.oncomplete = () => res(); tx.onerror = tx.onabort = () => rej(tx.error); })); }
   function idbKeys(store) { return idbOpen().then(db => new Promise((res, rej) => { const r = db.transaction(store).objectStore(store).getAllKeys(); r.onsuccess = () => res(Array.isArray(r.result) ? r.result.map(String) : []); r.onerror = () => rej(r.error); })); }
+  function idbBatchScenarioDetails(puts, deletes) {
+    return idbOpen().then(db => new Promise((res, rej) => {
+      const tx = db.transaction('scenario_details', 'readwrite');
+      const st = tx.objectStore('scenario_details');
+      if (Array.isArray(puts)) {
+        for (let i = 0; i < puts.length; i++) {
+          const item = puts[i];
+          if (item && item.id) st.put(item.json, String(item.id));
+        }
+      }
+      if (Array.isArray(deletes)) {
+        for (let i = 0; i < deletes.length; i++) {
+          const did = deletes[i];
+          if (did) st.delete(String(did));
+        }
+      }
+      tx.oncomplete = () => res();
+      tx.onerror = tx.onabort = () => rej(tx.error);
+    }));
+  }
+  function idbGetAllScenarioDetailsMap() {
+    return idbOpen().then(db => new Promise((res, rej) => {
+      const out = new Map();
+      const tx = db.transaction('scenario_details', 'readonly');
+      const req = tx.objectStore('scenario_details').openCursor();
+      req.onsuccess = () => {
+        const cur = req.result;
+        if (!cur) return res(out);
+        out.set(String(cur.key), cur.value);
+        cur.continue();
+      };
+      req.onerror = () => rej(req.error);
+    }));
+  }
   window.idbGetRaw = async function (key) {
     const db = await idbOpen();
     return new Promise((resolve, reject) => {
@@ -56,14 +95,736 @@
   };
   window.idbSetRaw = async function (key, value) {
     const db = await idbOpen();
-    return new Promise((resolve, reject) => {
+    await new Promise((resolve, reject) => {
       const tx = db.transaction('kv', 'readwrite');
       tx.objectStore('kv').put(value, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
+    // 外部（アカウント切替など）が旧 'state' キーを直接上書きした場合も2層ストアを自動同期する
+    if (key === 'state' && typeof value === 'string' && !window.__internalLegacyStateWrite) {
+      try {
+        const parsed = value ? JSON.parse(value) : null;
+        if (parsed && typeof parsed === 'object') {
+          await replaceSplitStorageFromFullState(parsed);
+        }
+      } catch (e) { logSoft('idbSetRaw.syncSplit', e); }
+    }
   };
+
+  // ===== 2層保存・O(1)ダーティ追跡・オンデマンドハイドレーション基盤 =====
+  const INDEX_STATE_KV_KEY = 'state_index';
+  const SPLIT_MIGRATED_KV_KEY = 'split_v2_migrated';
+  const PRE_SPLIT_BACKUP_KV_KEY = 'state_backup_before_split_v2';
+  const INDEX_STATE_FILENAME = 'index_state.json';
+  const PRE_SPLIT_BACKUP_FILENAME = 'backup_before_split_v2.json';
+  const SCENARIOS_SUBDIR = 'scenarios';
+
+  const dirtyScenarioIds = new Set();
+  const deletedScenarioIds = new Set();
+  const pendingIdbDirtyIds = new Set();
+  const pendingIdbDeletedIds = new Set();
+  const pendingDiskDirtyIds = new Set();
+  const pendingDiskDeletedIds = new Set();
+  const knownScenarioIds = new Set();
+  const scenarioDirtyGen = new Map();
+  let dirtyGlobalMeta = false;
+  let diskChangesSinceBackup = false;
+
+  function bumpUsedAssetLookupVer() {
+    if (typeof window !== 'undefined') window.__usedAssetLookupVer = (window.__usedAssetLookupVer || 0) + 1;
+  }
+  function markScenarioDirty(id) {
+    if (id == null || id === '') return;
+    const sid = String(id);
+    dirtyScenarioIds.add(sid);
+    pendingIdbDirtyIds.add(sid);
+    pendingDiskDirtyIds.add(sid);
+    deletedScenarioIds.delete(sid);
+    pendingIdbDeletedIds.delete(sid);
+    pendingDiskDeletedIds.delete(sid);
+    scenarioDirtyGen.set(sid, (scenarioDirtyGen.get(sid) || 0) + 1);
+    diskChangesSinceBackup = true;
+    bumpUsedAssetLookupVer();
+    if (typeof window !== 'undefined' && typeof window.__onHistoryScenarioTouched === 'function') {
+      try { window.__onHistoryScenarioTouched(sid); } catch (_) { }
+    }
+  }
+  function markScenarioDeleted(id) {
+    if (id == null || id === '') return;
+    const sid = String(id);
+    deletedScenarioIds.add(sid);
+    pendingIdbDeletedIds.add(sid);
+    pendingDiskDeletedIds.add(sid);
+    dirtyScenarioIds.delete(sid);
+    pendingIdbDirtyIds.delete(sid);
+    pendingDiskDirtyIds.delete(sid);
+    diskChangesSinceBackup = true;
+    bumpUsedAssetLookupVer();
+    if (typeof window !== 'undefined' && typeof window.__onHistoryScenarioTouched === 'function') {
+      try { window.__onHistoryScenarioTouched(sid); } catch (_) { }
+    }
+  }
+  function markGlobalMetaDirty() {
+    dirtyGlobalMeta = true;
+    diskChangesSinceBackup = true;
+    bumpUsedAssetLookupVer();
+  }
+  function syncKnownScenarioIds() {
+    knownScenarioIds.clear();
+    if (typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) {
+      for (let i = 0; i < appState.scenarios.length; i++) {
+        const sc = appState.scenarios[i];
+        if (sc && sc.id != null) knownScenarioIds.add(String(sc.id));
+      }
+    }
+  }
+  window.dirtyScenarioIds = dirtyScenarioIds;
+  window.deletedScenarioIds = deletedScenarioIds;
+  window.markScenarioDirty = markScenarioDirty;
+  window.markScenarioDeleted = markScenarioDeleted;
+  window.markGlobalMetaDirty = markGlobalMetaDirty;
+
+  function scenarioDetailFilePath(scId) {
+    if (!IS_ELECTRON || !DATA_ROOT || !path) return '';
+    const safe = String(scId || '').replace(/[^A-Za-z0-9._-]/g, '_');
+    if (!safe) return '';
+    return path.join(DATA_ROOT, SCENARIOS_SUBDIR, safe + '.json');
+  }
+  function scenarioDetailGzipFilePath(scId) {
+    const fp = scenarioDetailFilePath(scId);
+    return fp ? fp + '.gz' : '';
+  }
+  function _getNodeZlib() {
+    if (!IS_ELECTRON || typeof require !== 'function') return null;
+    try { return require('zlib'); } catch (_) { return null; }
+  }
+  function _getDiskIpc() {
+    if (!IS_ELECTRON || typeof require !== 'function') return null;
+    try {
+      const el = require('electron');
+      return (el && el.ipcRenderer && typeof el.ipcRenderer.invoke === 'function') ? el.ipcRenderer : null;
+    } catch (_) { return null; }
+  }
+  function _toUint8View(res) {
+    if (!res) return null;
+    if (res instanceof Uint8Array) return res;
+    if (res instanceof ArrayBuffer) return new Uint8Array(res);
+    if (res.buffer) return new Uint8Array(res.buffer, res.byteOffset || 0, res.byteLength || res.length || 0);
+    return new Uint8Array(res);
+  }
+  async function diskGzipAsync(strOrBuf) {
+    const rawBuf = typeof strOrBuf === 'string' ? new TextEncoder().encode(strOrBuf) : _toUint8View(strOrBuf);
+    const ipc = _getDiskIpc();
+    if (ipc) {
+      try {
+        const res = await ipc.invoke('taku:disk-gzip-compress', rawBuf);
+        const u8 = _toUint8View(res);
+        if (u8 && u8.byteLength) return u8;
+      } catch (_) {}
+      try {
+        const res2 = await ipc.invoke('taku:gzip-compress', rawBuf);
+        const u8 = _toUint8View(res2);
+        if (u8 && u8.byteLength) return u8;
+      } catch (_) {}
+    }
+    const z = _getNodeZlib();
+    if (z && typeof z.gzip === 'function') {
+      return await new Promise((resolve, reject) => {
+        z.gzip(Buffer.from(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength), { level: 6 }, (err, out) => {
+          if (err) reject(err);
+          else resolve(out);
+        });
+      });
+    }
+    if (window.CloudCodec && typeof window.CloudCodec.gzipCompress === 'function') {
+      return await window.CloudCodec.gzipCompress(rawBuf);
+    }
+    return rawBuf;
+  }
+  async function diskGunzipAsync(buf) {
+    const u8 = _toUint8View(buf);
+    if (!u8 || u8.byteLength < 2 || u8[0] !== 0x1f || u8[1] !== 0x8b) return u8 || new Uint8Array(0);
+    const ipc = _getDiskIpc();
+    if (ipc) {
+      try {
+        const res = await ipc.invoke('taku:disk-gzip-decompress', u8);
+        const out = _toUint8View(res);
+        if (out) return out;
+      } catch (_) {}
+      try {
+        const res2 = await ipc.invoke('taku:gzip-decompress', u8);
+        const out = _toUint8View(res2);
+        if (out) return out;
+      } catch (_) {}
+    }
+    const z = _getNodeZlib();
+    if (z && typeof z.gunzip === 'function') {
+      return await new Promise((resolve, reject) => {
+        z.gunzip(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength), (err, out) => {
+          if (err) reject(err);
+          else resolve(out);
+        });
+      });
+    }
+    if (window.CloudCodec && typeof window.CloudCodec.gzipDecompress === 'function') {
+      return await window.CloudCodec.gzipDecompress(u8);
+    }
+    return u8;
+  }
+  function diskGzipSync(strOrBuf) {
+    const z = _getNodeZlib();
+    const buf = typeof strOrBuf === 'string' ? Buffer.from(strOrBuf, 'utf8') : Buffer.from(strOrBuf);
+    return (z && typeof z.gzipSync === 'function') ? z.gzipSync(buf, { level: 6 }) : buf;
+  }
+  function diskGunzipSync(buf) {
+    const u8 = _toUint8View(buf);
+    if (!u8 || u8.byteLength < 2 || u8[0] !== 0x1f || u8[1] !== 0x8b) return u8 ? Buffer.from(u8) : Buffer.alloc(0);
+    const z = _getNodeZlib();
+    return (z && typeof z.gunzipSync === 'function') ? z.gunzipSync(Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength)) : Buffer.from(u8);
+  }
+  function shouldCompressScenarioDetail(sc, detJson, gzPath) {
+    if (sc && Array.isArray(sc.docTexts) && sc.docTexts.length > 0) return true;
+    if (typeof detJson === 'string' && detJson.length >= 24576) return true;
+    if (gzPath && IS_ELECTRON && fs && fs.existsSync && fs.existsSync(gzPath)) return true;
+    return false;
+  }
+  async function writeFileAtomicAsync(filePath, content) {
+    if (!IS_ELECTRON || !fs || !filePath) return;
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    const tmpFile = filePath + '.tmp.' + Date.now() + '.' + Math.random().toString(36).slice(2, 6);
+    const isStr = typeof content === 'string';
+    try {
+      if (isStr) await fs.promises.writeFile(tmpFile, content, 'utf8');
+      else await fs.promises.writeFile(tmpFile, content);
+      try {
+        await fs.promises.rename(tmpFile, filePath);
+      } catch (_renErr) {
+        if (isStr) await fs.promises.writeFile(filePath, content, 'utf8');
+        else await fs.promises.writeFile(filePath, content);
+        try { await fs.promises.unlink(tmpFile); } catch (_) { }
+      }
+    } catch (e) {
+      try { await fs.promises.unlink(tmpFile); } catch (_) { }
+      throw e;
+    }
+  }
+  function writeFileAtomicSync(filePath, content) {
+    if (!IS_ELECTRON || !fs || !filePath) return;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpFile = filePath + '.tmp.' + Date.now() + '.' + Math.random().toString(36).slice(2, 6);
+    const isStr = typeof content === 'string';
+    try {
+      if (isStr) fs.writeFileSync(tmpFile, content, 'utf8');
+      else fs.writeFileSync(tmpFile, content);
+      try {
+        fs.renameSync(tmpFile, filePath);
+      } catch (_renErr) {
+        if (isStr) fs.writeFileSync(filePath, content, 'utf8');
+        else fs.writeFileSync(filePath, content);
+        try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) { }
+      }
+    } catch (e) {
+      try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) { }
+      throw e;
+    }
+  }
+  async function writeScenarioDetailFileAsync(scId, detJson, sc) {
+    const fp = scenarioDetailFilePath(scId);
+    const gzFp = scenarioDetailGzipFilePath(scId);
+    if (!fp || !gzFp) return;
+    if (shouldCompressScenarioDetail(sc, detJson, gzFp)) {
+      const gzBytes = await diskGzipAsync(detJson);
+      await writeFileAtomicAsync(gzFp, gzBytes);
+      try { if (fs.existsSync(fp)) await fs.promises.unlink(fp); } catch (_) { }
+    } else {
+      await writeFileAtomicAsync(fp, detJson);
+      try { if (fs.existsSync(gzFp)) await fs.promises.unlink(gzFp); } catch (_) { }
+    }
+  }
+  function writeScenarioDetailFileSync(scId, detJson, sc) {
+    const fp = scenarioDetailFilePath(scId);
+    const gzFp = scenarioDetailGzipFilePath(scId);
+    if (!fp || !gzFp) return;
+    if (shouldCompressScenarioDetail(sc, detJson, gzFp)) {
+      const gzBytes = diskGzipSync(detJson);
+      writeFileAtomicSync(gzFp, gzBytes);
+      try { if (fs.existsSync(fp)) fs.unlinkSync(fp); } catch (_) { }
+    } else {
+      writeFileAtomicSync(fp, detJson);
+      try { if (fs.existsSync(gzFp)) fs.unlinkSync(gzFp); } catch (_) { }
+    }
+  }
+  async function deleteScenarioDetailFilesAsync(scId) {
+    const fp = scenarioDetailFilePath(scId);
+    const gzFp = scenarioDetailGzipFilePath(scId);
+    for (const p of [gzFp, fp]) {
+      if (!p) continue;
+      try { await fs.promises.unlink(p); } catch (e) { if (e && e.code !== 'ENOENT') logSoft('delDiskScAsync', e); }
+    }
+  }
+  function deleteScenarioDetailFilesSync(scId) {
+    const fp = scenarioDetailFilePath(scId);
+    const gzFp = scenarioDetailGzipFilePath(scId);
+    for (const p of [gzFp, fp]) {
+      if (!p) continue;
+      try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (e) { logSoft('delDiskScSync', e); }
+    }
+  }
+  async function readScenarioDetailDiskRawAsync(scId) {
+    const sid = String(scId || '');
+    if (!sid || !IS_ELECTRON || !fs || !DATA_ROOT) return null;
+    const gzFp = scenarioDetailGzipFilePath(sid);
+    const fp = scenarioDetailFilePath(sid);
+    if (gzFp && fs.existsSync(gzFp)) {
+      try {
+        const rawBuf = await fs.promises.readFile(gzFp);
+        const dec = await diskGunzipAsync(rawBuf);
+        return new TextDecoder('utf-8').decode(dec);
+      } catch (e) { logSoft('readScenarioDetailDiskGzAsync', e); }
+    }
+    if (fp && fs.existsSync(fp)) {
+      try {
+        return await fs.promises.readFile(fp, 'utf8');
+      } catch (e) { logSoft('readScenarioDetailDiskAsync', e); }
+    }
+    return null;
+  }
+  function readScenarioDetailSync(scId) {
+    const sid = String(scId || '');
+    if (!sid) return null;
+    if (IS_ELECTRON && fs && DATA_ROOT) {
+      const gzFp = scenarioDetailGzipFilePath(sid);
+      const fp = scenarioDetailFilePath(sid);
+      try {
+        if (gzFp && fs.existsSync(gzFp)) {
+          const rawBuf = fs.readFileSync(gzFp);
+          const raw = diskGunzipSync(rawBuf).toString('utf8');
+          return raw ? JSON.parse(raw) : null;
+        }
+      } catch (e) { logSoft('readScenarioDetailGzSync', e); }
+      try {
+        if (fp && fs.existsSync(fp)) {
+          const raw = fs.readFileSync(fp, 'utf8');
+          return raw ? JSON.parse(raw) : null;
+        }
+      } catch (e) { logSoft('readScenarioDetailSync', e); }
+    }
+    return null;
+  }
+  async function readScenarioDetailRawAsync(scId) {
+    const sid = String(scId || '');
+    if (!sid) return null;
+    if (IS_ELECTRON && fs && DATA_ROOT) {
+      const diskRaw = await readScenarioDetailDiskRawAsync(sid);
+      if (diskRaw != null) return diskRaw;
+    }
+    try {
+      const raw = await idbGet('scenario_details', sid);
+      if (raw != null) return typeof raw === 'string' ? raw : JSON.stringify(raw);
+    } catch (e) { logSoft('readScenarioDetailIdbAsync', e); }
+    return null;
+  }
+  async function readScenarioDetailAsync(scId) {
+    const raw = await readScenarioDetailRawAsync(scId);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (e) { logSoft('readScenarioDetailAsync.parse', e); return null; }
+  }
+
+  const _hydrateInFlight = new Map();
+  let _syncDetailCache = null;
+  let _syncDetailCacheAt = 0;
+
+  async function warmSyncDetailCache() {
+    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return;
+    const unhydrated = appState.scenarios.filter(sc => sc && sc.id != null && sc._detailHydrated === false);
+    if (!unhydrated.length) {
+      _syncDetailCache = null;
+      _syncDetailCacheAt = 0;
+      return;
+    }
+    const cache = new Map();
+    if (IS_ELECTRON && fs && DATA_ROOT) {
+      const CONC = 16;
+      let idx = 0;
+      await Promise.all(Array.from({ length: Math.min(CONC, unhydrated.length) }, async () => {
+        while (idx < unhydrated.length) {
+          const sc = unhydrated[idx++];
+          const sid = String(sc.id);
+          const det = await readScenarioDetailAsync(sid);
+          if (det) cache.set(sid, det);
+        }
+      }));
+    } else {
+      try {
+        const allRaw = await idbGetAllScenarioDetailsMap();
+        for (let i = 0; i < unhydrated.length; i++) {
+          const sid = String(unhydrated[i].id);
+          const raw = allRaw.get(sid);
+          if (raw) {
+            try { cache.set(sid, typeof raw === 'string' ? JSON.parse(raw) : raw); } catch (_) { }
+          }
+        }
+      } catch (e) { logSoft('warmSyncDetailCache.idb', e); }
+    }
+    _syncDetailCache = cache;
+    _syncDetailCacheAt = Date.now();
+  }
+  window.warmSyncDetailCache = warmSyncDetailCache;
+
+  function getCachedOrSyncDetail(scId) {
+    const sid = String(scId || '');
+    if (!sid) return null;
+    if (_syncDetailCache && (Date.now() - _syncDetailCacheAt < 30000) && _syncDetailCache.has(sid)) {
+      return _syncDetailCache.get(sid);
+    }
+    return readScenarioDetailSync(sid);
+  }
+
+  function ensureScenarioHydratedSync(scenarioId) {
+    if (scenarioId == null || scenarioId === '' || typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return null;
+    const sid = String(scenarioId);
+    const sc = appState.scenarios.find(s => s && String(s.id) === sid);
+    if (!sc) return null;
+    if (sc._detailHydrated !== false) return sc;
+    const det = getCachedOrSyncDetail(sid);
+    if (det) {
+      if (typeof applyScenarioDetail === 'function') applyScenarioDetail(sc, det);
+      else { Object.assign(sc, det); sc._detailHydrated = true; }
+      if (typeof cleanScenarioBlobUrls === 'function') cleanScenarioBlobUrls(sc, { forceClear: true });
+      if (typeof replaceRefs === 'function') replaceRefs(sc);
+      if (typeof requestRefsIn === 'function') requestRefsIn(sc);
+      if (typeof computeScenarioUsedAssetIds === 'function') {
+        sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+      }
+      if (typeof scSigs !== 'undefined' && typeof sigOf === 'function') scSigs.set(sc.id, sigOf(sc));
+      if (typeof window !== 'undefined' && typeof window.__onHistoryScenarioHydrated === 'function') {
+        try { window.__onHistoryScenarioHydrated(sid); } catch (_) { }
+      }
+      return sc;
+    }
+    if (IS_ELECTRON && fs && DATA_ROOT) {
+      // Electron版で個別ファイルが存在しない場合は新規・空詳細としてハイドレート完了扱い
+      if (typeof applyScenarioDetail === 'function') applyScenarioDetail(sc, {});
+      else sc._detailHydrated = true;
+      if (typeof computeScenarioUsedAssetIds === 'function') {
+        sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+      }
+      if (typeof scSigs !== 'undefined' && typeof sigOf === 'function') scSigs.set(sc.id, sigOf(sc));
+      if (typeof window !== 'undefined' && typeof window.__onHistoryScenarioHydrated === 'function') {
+        try { window.__onHistoryScenarioHydrated(sid); } catch (_) { }
+      }
+      return sc;
+    }
+    // Web版（IDB非同期）はバックグラウンドで復元を開始し、未ロード保護(_detailHydrated=false)は維持する
+    void ensureScenarioHydrated(sid);
+    return sc;
+  }
+
+  async function ensureScenarioHydrated(scenarioId) {
+    if (scenarioId == null || scenarioId === '' || typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return null;
+    const sid = String(scenarioId);
+    const sc = appState.scenarios.find(s => s && String(s.id) === sid);
+    if (!sc) return null;
+    if (sc._detailHydrated !== false) return sc;
+    if (_hydrateInFlight.has(sid)) return await _hydrateInFlight.get(sid);
+    const p = (async () => {
+      try {
+        const det = await readScenarioDetailAsync(sid);
+        if (sc._detailHydrated !== false) return sc;
+        if (typeof applyScenarioDetail === 'function') applyScenarioDetail(sc, det || {});
+        else { if (det) Object.assign(sc, det); sc._detailHydrated = true; }
+        if (typeof cleanScenarioBlobUrls === 'function') cleanScenarioBlobUrls(sc, { forceClear: true });
+        if (typeof hydrateRefs === 'function') {
+          try { await hydrateRefs(sc); } catch (e) { logSoft('hydrateRefs.scenario', e); }
+        } else if (typeof replaceRefs === 'function') {
+          replaceRefs(sc);
+        }
+        if (typeof computeScenarioUsedAssetIds === 'function') {
+          sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+        }
+        if (typeof scSigs !== 'undefined' && typeof sigOf === 'function') scSigs.set(sc.id, sigOf(sc));
+        if (typeof window !== 'undefined' && typeof window.__onHistoryScenarioHydrated === 'function') {
+          try { window.__onHistoryScenarioHydrated(sid); } catch (_) { }
+        }
+        return sc;
+      } finally {
+        _hydrateInFlight.delete(sid);
+      }
+    })();
+    _hydrateInFlight.set(sid, p);
+    return await p;
+  }
+
+  async function ensureScenariosHydratedBatch(scenarioIds, opts) {
+    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return [];
+    const o = opts || {};
+    const chunkSize = Math.max(1, Number(o.chunkSize) || 20);
+    const concurrency = Math.max(1, Number(o.concurrency) || 8);
+    const scMap = new Map();
+    for (let i = 0; i < appState.scenarios.length; i++) {
+      const s = appState.scenarios[i];
+      if (s && s.id != null) scMap.set(String(s.id), s);
+    }
+    const rawIds = Array.isArray(scenarioIds) ? scenarioIds : [...scMap.keys()];
+    const needIds = [];
+    const seen = new Set();
+    for (let i = 0; i < rawIds.length; i++) {
+      const sid = String(rawIds[i] || '');
+      if (!sid || seen.has(sid)) continue;
+      seen.add(sid);
+      const sc = scMap.get(sid);
+      if (sc && sc._detailHydrated === false) needIds.push(sid);
+    }
+    const hydratedNow = [];
+    if (!needIds.length) return hydratedNow;
+    for (let start = 0; start < needIds.length; start += chunkSize) {
+      const chunk = needIds.slice(start, start + chunkSize);
+      let idx = 0;
+      await Promise.all(Array.from({ length: Math.min(concurrency, chunk.length) }, async () => {
+        while (idx < chunk.length) {
+          const sid = chunk[idx++];
+          const sc = await ensureScenarioHydrated(sid);
+          if (sc && sc._detailHydrated !== false) hydratedNow.push(sid);
+        }
+      }));
+      if (typeof o.onProgress === 'function') {
+        try { o.onProgress(Math.min(needIds.length, start + chunk.length), needIds.length); } catch (_) { }
+      }
+      if (start + chunkSize < needIds.length) {
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+    return hydratedNow;
+  }
+
+  function releaseScenarioDetails(ids, opts) {
+    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios) || typeof SCENARIO_DETAIL_KEYS === 'undefined') return 0;
+    const o = opts || {};
+    const allowSavedDirty = !!o.allowSavedDirty;
+    const openIds = new Set();
+    if (typeof currentScenarioId !== 'undefined' && currentScenarioId) openIds.add(String(currentScenarioId));
+    if (typeof window !== 'undefined') {
+      if (window.CCF && CCF.S && CCF.S.key && CCF.S.key !== '_default') openIds.add(String(CCF.S.key));
+      if (window.__openScenarioDetailId) openIds.add(String(window.__openScenarioDetailId));
+    }
+    const scMap = new Map();
+    for (let i = 0; i < appState.scenarios.length; i++) {
+      const s = appState.scenarios[i];
+      if (s && s.id != null) scMap.set(String(s.id), s);
+    }
+    const idList = Array.isArray(ids) || (ids instanceof Set) ? [...ids] : [...scMap.keys()];
+    let released = 0;
+    for (let i = 0; i < idList.length; i++) {
+      const sid = String(idList[i] || '');
+      if (!sid || openIds.has(sid)) continue;
+      if (pendingIdbDirtyIds.has(sid) || pendingDiskDirtyIds.has(sid)) continue;
+      if (!allowSavedDirty && dirtyScenarioIds.has(sid)) continue;
+      const sc = scMap.get(sid);
+      if (!sc || sc._detailHydrated === false) continue;
+      if (typeof computeScenarioUsedAssetIds === 'function') {
+        sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+      }
+      for (let k = 0; k < SCENARIO_DETAIL_KEYS.length; k++) {
+        delete sc[SCENARIO_DETAIL_KEYS[k]];
+      }
+      sc._detailHydrated = false;
+      if (typeof scSigs !== 'undefined' && typeof sigOf === 'function') scSigs.set(sc.id, sigOf(sc));
+      if (typeof window !== 'undefined' && typeof window.__onHistoryScenarioHydrated === 'function') {
+        try { window.__onHistoryScenarioHydrated(sid); } catch (_) { }
+      }
+      released++;
+    }
+    return released;
+  }
+
+  window.ensureScenarioHydrated = ensureScenarioHydrated;
+  window.ensureScenarioHydratedSync = ensureScenarioHydratedSync;
+  window.ensureScenariosHydratedBatch = ensureScenariosHydratedBatch;
+  window.releaseScenarioDetails = releaseScenarioDetails;
+
+  async function buildFullExportState(opts) {
+    const o = opts || {};
+    if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(appState);
+    const srcScs = Array.isArray(appState.scenarios) ? appState.scenarios : [];
+    const needIds = [];
+    for (let i = 0; i < srcScs.length; i++) {
+      const sc = srcScs[i];
+      if (sc && sc.id != null && sc._detailHydrated === false) needIds.push(String(sc.id));
+    }
+    const detailMap = new Map();
+    if (needIds.length) {
+      if (IS_ELECTRON && fs && DATA_ROOT) {
+        const CONC = 16;
+        let idx = 0;
+        await Promise.all(Array.from({ length: Math.min(CONC, needIds.length) }, async () => {
+          while (idx < needIds.length) {
+            const sid = needIds[idx++];
+            const det = await readScenarioDetailAsync(sid);
+            if (det) detailMap.set(sid, det);
+          }
+        }));
+      } else {
+        try {
+          const allRaw = await idbGetAllScenarioDetailsMap();
+          for (let i = 0; i < needIds.length; i++) {
+            const sid = needIds[i];
+            const raw = allRaw.get(sid);
+            if (raw) {
+              try { detailMap.set(sid, typeof raw === 'string' ? JSON.parse(raw) : raw); } catch (_) { }
+            }
+          }
+        } catch (e) { logSoft('buildFullExportState.idb', e); }
+      }
+    }
+    const fullScenarios = srcScs.map(sc => {
+      if (!sc || typeof sc !== 'object') return sc;
+      const base = {};
+      const keys = Object.keys(sc);
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i] !== '_detailHydrated') base[keys[i]] = sc[keys[i]];
+      }
+      if (sc._detailHydrated === false && sc.id != null) {
+        const det = detailMap.get(String(sc.id));
+        if (det && typeof det === 'object') {
+          const dKeys = typeof SCENARIO_DETAIL_KEYS !== 'undefined' ? SCENARIO_DETAIL_KEYS : Object.keys(det);
+          for (let i = 0; i < dKeys.length; i++) {
+            const dk = dKeys[i];
+            if (Object.prototype.hasOwnProperty.call(det, dk) && det[dk] !== undefined) {
+              base[dk] = det[dk];
+            }
+          }
+        }
+      }
+      return base;
+    });
+    const out = Object.assign({}, appState, { scenarios: fullScenarios });
+    if (o.forDisk) {
+      const ul = filterUnlinkedRoomsForDisk(out);
+      if (ul && ul.changed) out.unlinkedCcfRooms = ul.value;
+    }
+    return out;
+  }
+  window.buildFullExportState = buildFullExportState;
+
+  window.collectUnhydratedImageHashes = async function (usedSet) {
+    if (!usedSet || typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return true;
+    const unhydrated = appState.scenarios.filter(sc => sc && sc.id != null && sc._detailHydrated === false);
+    if (!unhydrated.length) return true;
+    const scanStr = raw => {
+      if (!raw || typeof raw !== 'string') return;
+      if (raw.indexOf('@img:') === -1) return;
+      for (const m of raw.matchAll(/@img:([a-z0-9]+)/g)) usedSet.add(m[1]);
+    };
+    try {
+      if (IS_ELECTRON && fs && DATA_ROOT) {
+        const CONC = 16;
+        let idx = 0;
+        let readFailed = false;
+        await Promise.all(Array.from({ length: Math.min(CONC, unhydrated.length) }, async () => {
+          while (idx < unhydrated.length) {
+            const sid = String(unhydrated[idx++].id);
+            const fp = scenarioDetailFilePath(sid);
+            const gzFp = scenarioDetailGzipFilePath(sid);
+            try {
+              if ((gzFp && fs.existsSync(gzFp)) || (fp && fs.existsSync(fp))) {
+                const raw = await readScenarioDetailDiskRawAsync(sid);
+                if (raw != null) scanStr(raw);
+                else readFailed = true;
+              }
+            } catch (e) {
+              logSoft('collectUnhydratedImageHashes.disk', e);
+              readFailed = true;
+            }
+          }
+        }));
+        return !readFailed;
+      } else {
+        const allRaw = await idbGetAllScenarioDetailsMap();
+        for (let i = 0; i < unhydrated.length; i++) {
+          const raw = allRaw.get(String(unhydrated[i].id));
+          if (typeof raw === 'string') scanStr(raw);
+          else if (raw) scanStr(JSON.stringify(raw));
+        }
+        return true;
+      }
+    } catch (e) {
+      logSoft('collectUnhydratedImageHashes', e);
+      return false;
+    }
+  };
+
+  async function replaceSplitStorageFromFullState(fullState, opts) {
+    if (!fullState || typeof fullState !== 'object') return;
+    const o = opts || {};
+    const scenarios = Array.isArray(fullState.scenarios) ? fullState.scenarios : [];
+    const newIdSet = new Set();
+    const idbPuts = [];
+    const diskWrites = [];
+    for (let i = 0; i < scenarios.length; i++) {
+      const sc = scenarios[i];
+      if (!sc || sc.id == null) continue;
+      const sid = String(sc.id);
+      newIdSet.add(sid);
+      const detJson = typeof serializeScenarioDetail === 'function'
+        ? serializeScenarioDetail(sc, { forDisk: IS_ELECTRON })
+        : JSON.stringify(typeof extractScenarioDetail === 'function' ? extractScenarioDetail(sc) : sc);
+      idbPuts.push({ id: sid, json: detJson });
+      if (IS_ELECTRON && fs && DATA_ROOT) diskWrites.push({ id: sid, json: detJson, sc });
+    }
+    // 消滅した旧シナリオIDの個別レコード／ファイルを削除
+    let oldIdbKeys = [];
+    try { oldIdbKeys = await idbKeys('scenario_details'); } catch (_) { }
+    const idbDeletes = oldIdbKeys.filter(k => !newIdSet.has(String(k)));
+    if (idbPuts.length || idbDeletes.length) {
+      await idbBatchScenarioDetails(idbPuts, idbDeletes);
+    }
+    const indexJsonIdb = typeof serializeIndexState === 'function'
+      ? serializeIndexState(fullState, { forDisk: false })
+      : serializeState(fullState);
+    await idbPut('kv', INDEX_STATE_KV_KEY, indexJsonIdb);
+    await idbPut('kv', SPLIT_MIGRATED_KV_KEY, { version: 2, migratedAt: Date.now() });
+
+    if (IS_ELECTRON && fs && DATA_ROOT) {
+      const scDir = path.join(DATA_ROOT, SCENARIOS_SUBDIR);
+      await fs.promises.mkdir(scDir, { recursive: true });
+      const CONC = 12;
+      let idx = 0;
+      await Promise.all(Array.from({ length: Math.min(CONC, diskWrites.length) }, async () => {
+        while (idx < diskWrites.length) {
+          const item = diskWrites[idx++];
+          await writeScenarioDetailFileAsync(item.id, item.json, item.sc);
+        }
+      }));
+      // 旧個別ファイルの掃除（.json / .json.gz 両対応）
+      try {
+        const files = await fs.promises.readdir(scDir);
+        const keepSafeIds = new Set([...newIdSet].map(id => String(id).replace(/[^A-Za-z0-9._-]/g, '_')));
+        for (const fn of files) {
+          const m = fn.match(/^(.+)\.json(?:\.gz)?$/i);
+          if (m && !keepSafeIds.has(m[1])) {
+            try { await fs.promises.unlink(path.join(scDir, fn)); } catch (_) { }
+          }
+        }
+      } catch (e) { logSoft('replaceSplit.cleanDisk', e); }
+      const indexJsonDisk = typeof serializeIndexState === 'function'
+        ? serializeIndexState(fullState, { forDisk: true })
+        : serializeStateForDisk(fullState);
+      await writeFileAtomicAsync(path.join(DATA_ROOT, INDEX_STATE_FILENAME), indexJsonDisk);
+    }
+    if (!o.keepDirty) {
+      dirtyScenarioIds.clear();
+      deletedScenarioIds.clear();
+      pendingIdbDirtyIds.clear();
+      pendingIdbDeletedIds.clear();
+      pendingDiskDirtyIds.clear();
+      pendingDiskDeletedIds.clear();
+      dirtyGlobalMeta = false;
+    }
+  }
+  window.replaceSplitStorageFromFullState = replaceSplitStorageFromFullState;
+
   let localSaveWarned = false;
   let saveStateTimer = null;
   let scJsonCache = null;   // シナリオ部分のシリアライズ結果。設定だけの変更(saveState(true))では再計算しない（通常のsaveState()は必ず破棄）
@@ -74,10 +835,27 @@
   let suppressDetailEditedCount = 0;
   window.beginSuppressDetailEdited = function () { suppressDetailEditedCount++; };
   window.endSuppressDetailEdited = function () { suppressDetailEditedCount = Math.max(0, suppressDetailEditedCount - 1); };
+  let saveBatchDepth = 0;
+  let saveBatchRequested = false;
+  let saveBatchSettingsOnly = true;
+  let saveBatchSkipCloud = true;
+  let saveBatchSkipDetailEdited = true;
+  let saveBatchRefreshNeeded = false;
   function saveState(settingsOnly, opts) {
-    if (!settingsOnly) scJsonCache = null;
+    if (settingsOnly) markGlobalMetaDirty();
+    else scJsonCache = null;
+    if (opts && opts.scenarioId) markScenarioDirty(opts.scenarioId);
     lastSerializedStateDirty = true;
     lastSerializedStateJson = null;
+    if (saveBatchDepth > 0) {
+      saveBatchRequested = true;
+      if (!settingsOnly) saveBatchSettingsOnly = false;
+      if (!(opts && opts.skipCloud)) saveBatchSkipCloud = false;
+      const skipDetail = !!(opts && opts.skipDetailEdited) || suppressDetailEditedCount > 0;
+      if (!settingsOnly && !skipDetail) saveBatchSkipDetailEdited = false;
+      if (!settingsOnly) saveBatchRefreshNeeded = true;
+      return;
+    }
     if (!(opts && opts.skipCloud)) pendingSkipCloud = false;
     else if (!saveStateTimer) pendingSkipCloud = true;
     const skipDetail = !!(opts && opts.skipDetailEdited) || suppressDetailEditedCount > 0;
@@ -90,6 +868,68 @@
       window.scheduleAutoDocTextExtraction();
     }
   }
+  async function runInSaveBatch(fn, opts) {
+    const o = opts || {};
+    saveBatchDepth++;
+    if (saveBatchDepth === 1) {
+      saveBatchRequested = false;
+      saveBatchSettingsOnly = true;
+      saveBatchSkipCloud = true;
+      saveBatchSkipDetailEdited = true;
+      saveBatchRefreshNeeded = false;
+    }
+    if (o.skipDetailEdited) suppressDetailEditedCount++;
+    try {
+      return await fn();
+    } finally {
+      if (o.skipDetailEdited) suppressDetailEditedCount = Math.max(0, suppressDetailEditedCount - 1);
+      saveBatchDepth = Math.max(0, saveBatchDepth - 1);
+      if (saveBatchDepth === 0) {
+        const shouldSave = saveBatchRequested || pendingIdbDirtyIds.size > 0 || pendingIdbDeletedIds.size > 0 || pendingDiskDirtyIds.size > 0 || pendingDiskDeletedIds.size > 0 || dirtyGlobalMeta;
+        const skipCloud = !!(o.skipCloud || (saveBatchRequested && saveBatchSkipCloud));
+        const skipDetailEdited = !!(o.skipDetailEdited || (saveBatchRequested && saveBatchSkipDetailEdited) || suppressDetailEditedCount > 0);
+        const needRefresh = saveBatchRefreshNeeded || !!o.forceRefresh;
+        const wasSettingsOnly = saveBatchRequested && saveBatchSettingsOnly && !pendingIdbDirtyIds.size && !pendingIdbDeletedIds.size && !pendingDiskDirtyIds.size && !pendingDiskDeletedIds.size;
+        saveBatchRequested = false;
+        saveBatchSettingsOnly = true;
+        saveBatchSkipCloud = true;
+        saveBatchSkipDetailEdited = true;
+        saveBatchRefreshNeeded = false;
+        if (shouldSave) {
+          clearTimeout(saveStateTimer);
+          saveStateTimer = null;
+          pendingSkipCloud = false;
+          pendingSkipDetailEdited = false;
+          saveStateNow({ skipCloud, skipDetailEdited });
+          if (IS_ELECTRON && fs && DATA_ROOT) {
+            try { await saveDiskAutosaveNow(false); } catch (e) { logSoft('runInSaveBatch.diskSave', e); }
+          } else {
+            try { await persistChain; } catch (e) { logSoft('runInSaveBatch.idbSave', e); }
+          }
+          if (!wasSettingsOnly && !skipCloud && typeof window.scheduleAutoDocTextExtraction === 'function') {
+            window.scheduleAutoDocTextExtraction();
+          }
+        }
+        if (needRefresh && !o.skipRefresh) {
+          try {
+            if (typeof window.resetDBViewCache === 'function') window.resetDBViewCache();
+            if (typeof populateScenarioDBSelect === 'function') populateScenarioDBSelect();
+            if (typeof renderDBView === 'function') renderDBView(true);
+            if (typeof renderSidebarTags === 'function') renderSidebarTags();
+            if (typeof renderGalleryAll === 'function') renderGalleryAll();
+            if (typeof renderHistoryTable === 'function') renderHistoryTable();
+            if (window.CCF && CCF.assets && typeof CCF.assets.invalidateUsage === 'function') CCF.assets.invalidateUsage();
+            if (window.CCF && CCF.S && CCF.S.ready) {
+              try { CCF.buildProjectSelect(); } catch (_) { }
+              if (CCF.library) try { CCF.library.render(); } catch (_) { }
+            }
+          } catch (e) { logSoft('runInSaveBatch.refresh', e); }
+        }
+      }
+    }
+  }
+  window.runInSaveBatch = runInSaveBatch;
+  window.isInSaveBatch = () => saveBatchDepth > 0;
   let _suppressDiskSaveOnUnload = false;
   window.addEventListener('pagehide', () => {
     if (_suppressDiskSaveOnUnload) return;
@@ -98,7 +938,7 @@
   });
   window.addEventListener('beforeunload', () => { if (_suppressDiskSaveOnUnload) return; saveDiskAutosaveNow(false, { sync: true }); });
 
-  // ===== ローカル自動保存（3世代ローテーションバックアップ） =====
+  // ===== ローカル自動保存（2層O(1)保存 ＋ 非同期3世代ローテーションバックアップ） =====
   function filterUnlinkedRoomsForDisk(o) {
     if (!o || typeof o !== 'object' || !o.unlinkedCcfRooms || typeof o.unlinkedCcfRooms !== 'object') {
       return { changed: false, value: o && o.unlinkedCcfRooms };
@@ -126,11 +966,15 @@
     }
     return { changed, value: changed ? nextObj : o.unlinkedCcfRooms };
   }
-  function serializeStateForDisk(src) {
+  function serializeStateForDisk(src, opts) {
+    const o = opts || {};
+    const excludeDocTexts = !!o.excludeDocTexts;
     const toRef = typeof urlToRef === 'function' ? urlToRef : (typeof window !== 'undefined' && typeof window.urlToRef === 'function' ? window.urlToRef : null);
     const ul = filterUnlinkedRoomsForDisk(src);
     const target = ul.changed ? Object.assign({}, src, { unlinkedCcfRooms: ul.value }) : src;
     return JSON.stringify(target, (k, v) => {
+      if (k === '_detailHydrated') return undefined;
+      if (excludeDocTexts && k === 'docTexts') return undefined;
       if (typeof v !== 'string') return v;
       if (v.startsWith('data:image/') && v.length >= 5000) {
         const ref = toRef ? toRef(v) : '';
@@ -140,35 +984,67 @@
       return v;
     });
   }
-  function buildFullAppStateJsonSync() {
+  function buildFullAppStateJsonSync(opts) {
     if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(appState);
-    if (!lastSerializedStateDirty && lastSerializedStateJson) {
-      const ul = filterUnlinkedRoomsForDisk(appState);
-      if (!ul.changed && lastSerializedStateJson.indexOf('data:image/') === -1) {
-        return lastSerializedStateJson;
-      }
+    const srcScs = Array.isArray(appState.scenarios) ? appState.scenarios : [];
+    const hasUnhydrated = srcScs.some(sc => sc && sc._detailHydrated === false);
+    if (!hasUnhydrated) {
+      return serializeStateForDisk(appState, opts);
     }
-    return serializeStateForDisk(appState);
+    const mergedScs = srcScs.map(sc => {
+      if (!sc || typeof sc !== 'object' || sc._detailHydrated !== false) return sc;
+      const det = getCachedOrSyncDetail(sc.id);
+      if (!det || typeof det !== 'object') return sc;
+      return Object.assign({}, sc, det);
+    });
+    return serializeStateForDisk(Object.assign({}, appState, { scenarios: mergedScs }), opts);
   }
-  async function buildFullAppStateJson() {
-    const json = buildFullAppStateJsonSync();
+  async function buildFullAppStateJson(opts) {
+    const fullState = await buildFullExportState({ forDisk: true });
+    const json = serializeStateForDisk(fullState, opts);
     await persistChain;
     return json;
   }
+  function cleanupLegacyUncompressedDiskBackupsSync() {
+    if (!IS_ELECTRON || !fs || !DATA_ROOT) return;
+    const gz1 = path.join(DATA_ROOT, 'backup_1.json.gz');
+    try {
+      if (!fs.existsSync(gz1) || fs.statSync(gz1).size <= 0) return;
+    } catch (_) { return; }
+    for (let i = 1; i <= 3; i++) {
+      const legacyPath = path.join(DATA_ROOT, `backup_${i}.json`);
+      try { if (fs.existsSync(legacyPath)) fs.unlinkSync(legacyPath); } catch (e) { logSoft(`delLegacyBkSync_${i}`, e); }
+    }
+  }
+  async function cleanupLegacyUncompressedDiskBackupsAsync() {
+    if (!IS_ELECTRON || !fs || !DATA_ROOT || !fs.promises) return;
+    const gz1 = path.join(DATA_ROOT, 'backup_1.json.gz');
+    try {
+      const st = await fs.promises.stat(gz1);
+      if (!st || !st.isFile() || st.size <= 0) return;
+    } catch (_) { return; }
+    for (let i = 1; i <= 3; i++) {
+      const legacyPath = path.join(DATA_ROOT, `backup_${i}.json`);
+      try { await fs.promises.unlink(legacyPath); } catch (e) { if (e && e.code !== 'ENOENT') logSoft(`delLegacyBkAsync_${i}`, e); }
+    }
+  }
   let lastRotationTime = 0;
+  let backupRotationInFlight = false;
   function rotateDiskBackupsSync(force) {
     if (!IS_ELECTRON || !fs || !DATA_ROOT) return;
     try {
       fs.mkdirSync(DATA_ROOT, { recursive: true });
-      const autoFile = path.join(DATA_ROOT, 'autosave_state.json');
-      if (!fs.existsSync(autoFile)) return;
       const now = Date.now();
-      if (!force && (now - lastRotationTime < 30000)) return;
+      if (!force && (now - lastRotationTime < 600000)) return;
       lastRotationTime = now;
-      const b1 = path.join(DATA_ROOT, 'backup_1.json'), b2 = path.join(DATA_ROOT, 'backup_2.json'), b3 = path.join(DATA_ROOT, 'backup_3.json');
+      const b1 = path.join(DATA_ROOT, 'backup_1.json.gz'), b2 = path.join(DATA_ROOT, 'backup_2.json.gz'), b3 = path.join(DATA_ROOT, 'backup_3.json.gz');
       if (fs.existsSync(b2)) { try { fs.copyFileSync(b2, b3); } catch (e) { logSoft('rot b3', e); } }
       if (fs.existsSync(b1)) { try { fs.copyFileSync(b1, b2); } catch (e) { logSoft('rot b2', e); } }
-      try { fs.copyFileSync(autoFile, b1); } catch (e) { logSoft('rot b1', e); }
+      const json = buildFullAppStateJsonSync({ excludeDocTexts: true });
+      const gzBytes = diskGzipSync(json);
+      writeFileAtomicSync(b1, gzBytes);
+      cleanupLegacyUncompressedDiskBackupsSync();
+      diskChangesSinceBackup = false;
     } catch (e) { logSoft('rotateDiskBackupsSync', e); }
   }
   async function rotateDiskBackups(force, opts) {
@@ -177,18 +1053,23 @@
       rotateDiskBackupsSync(force);
       return;
     }
+    if (backupRotationInFlight) return;
+    const now = Date.now();
+    if (!force && (now - lastRotationTime < 600000)) return;
+    backupRotationInFlight = true;
     try {
       await fs.promises.mkdir(DATA_ROOT, { recursive: true });
-      const autoFile = path.join(DATA_ROOT, 'autosave_state.json');
-      try { await fs.promises.access(autoFile); } catch (_) { return; }
-      const now = Date.now();
-      if (!force && (now - lastRotationTime < 30000)) return;
-      lastRotationTime = now;
-      const b1 = path.join(DATA_ROOT, 'backup_1.json'), b2 = path.join(DATA_ROOT, 'backup_2.json'), b3 = path.join(DATA_ROOT, 'backup_3.json');
+      const json = await buildFullAppStateJson({ excludeDocTexts: true });
+      const gzBytes = await diskGzipAsync(json);
+      lastRotationTime = Date.now();
+      const b1 = path.join(DATA_ROOT, 'backup_1.json.gz'), b2 = path.join(DATA_ROOT, 'backup_2.json.gz'), b3 = path.join(DATA_ROOT, 'backup_3.json.gz');
       try { await fs.promises.access(b2); await fs.promises.copyFile(b2, b3); } catch (e) { if (e && e.code !== 'ENOENT') logSoft('rot b3', e); }
       try { await fs.promises.access(b1); await fs.promises.copyFile(b1, b2); } catch (e) { if (e && e.code !== 'ENOENT') logSoft('rot b2', e); }
-      try { await fs.promises.copyFile(autoFile, b1); } catch (e) { logSoft('rot b1', e); }
+      await writeFileAtomicAsync(b1, gzBytes);
+      await cleanupLegacyUncompressedDiskBackupsAsync();
+      diskChangesSinceBackup = false;
     } catch (e) { logSoft('rotateDiskBackups', e); }
+    finally { backupRotationInFlight = false; }
   }
   let diskAutosaveTimer = null;
   let diskAutosaveInFlight = false;
@@ -200,27 +1081,39 @@
   function saveDiskAutosaveSyncFallback(forceOverwriteAll) {
     if (!IS_ELECTRON || !fs || !DATA_ROOT) return;
     try {
-      if (!forceOverwriteAll) rotateDiskBackupsSync(false);
-      const json = buildFullAppStateJsonSync();
-      const autoFile = path.join(DATA_ROOT, 'autosave_state.json'), tmpFile = autoFile + '.tmp';
+      if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(appState);
+      if (typeof stampScenarios === 'function') stampScenarios({ skipDetailEdited: true });
       fs.mkdirSync(DATA_ROOT, { recursive: true });
-      try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) { }
-      fs.writeFileSync(tmpFile, json, 'utf8');
-      try {
-        fs.renameSync(tmpFile, autoFile);
-      } catch (_renErr) {
-        fs.writeFileSync(autoFile, json, 'utf8');
-        try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) { }
-      }
+      const scById = new Map((Array.isArray(appState.scenarios) ? appState.scenarios : []).filter(s => s && s.id != null).map(s => [String(s.id), s]));
+      const idsToWrite = new Set(pendingDiskDirtyIds);
       if (forceOverwriteAll === true) {
+        scById.forEach((sc, sid) => { if (sc._detailHydrated === true) idsToWrite.add(sid); });
+      }
+      idsToWrite.forEach(sid => {
+        const sc = scById.get(sid);
+        // 未ロード(_detailHydrated === false)の個別ファイルは絶対に上書きしない
+        if (!sc || sc._detailHydrated !== true) return;
+        const detJson = typeof serializeScenarioDetail === 'function' ? serializeScenarioDetail(sc, { forDisk: true }) : serializeStateForDisk(extractScenarioDetail(sc));
+        writeScenarioDetailFileSync(sid, detJson, sc);
+        pendingDiskDirtyIds.delete(sid);
+      });
+      [...pendingDiskDeletedIds].forEach(delId => {
+        deleteScenarioDetailFilesSync(delId);
+        pendingDiskDeletedIds.delete(delId);
+      });
+      const indexJson = typeof serializeIndexState === 'function' ? serializeIndexState(appState, { forDisk: true }) : serializeStateForDisk(appState);
+      writeFileAtomicSync(path.join(DATA_ROOT, INDEX_STATE_FILENAME), indexJson);
+      dirtyGlobalMeta = false;
+      if (forceOverwriteAll === true) {
+        const fullJson = buildFullAppStateJsonSync({ excludeDocTexts: true });
+        const gzBytes = diskGzipSync(fullJson);
         lastRotationTime = Date.now();
         for (let i = 1; i <= 3; i++) {
-          const bf = path.join(DATA_ROOT, `backup_${i}.json`);
-          try { fs.copyFileSync(autoFile, bf); }
-          catch (e) {
-            try { fs.writeFileSync(bf, json, 'utf8'); } catch (e2) { logSoft(`forceRot b${i}`, e2 || e); }
-          }
+          const bf = path.join(DATA_ROOT, `backup_${i}.json.gz`);
+          try { writeFileAtomicSync(bf, gzBytes); } catch (e2) { logSoft(`forceRot b${i}`, e2); }
         }
+        cleanupLegacyUncompressedDiskBackupsSync();
+        diskChangesSinceBackup = false;
       }
     } catch (e) { console.error('[diskAutosave] 同期保存失敗', e); }
   }
@@ -238,27 +1131,58 @@
     }
     diskAutosaveInFlight = true;
     try {
-      if (!forceOverwriteAll) await rotateDiskBackups(false);
-      const json = await buildFullAppStateJson();
-      const autoFile = path.join(DATA_ROOT, 'autosave_state.json'), tmpFile = autoFile + '.tmp';
+      if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(appState);
+      if (typeof stampScenarios === 'function') stampScenarios({ skipDetailEdited: true });
       await fs.promises.mkdir(DATA_ROOT, { recursive: true });
-      try { await fs.promises.unlink(tmpFile); } catch (_) { }
-      await fs.promises.writeFile(tmpFile, json, 'utf8');
-      try {
-        await fs.promises.rename(tmpFile, autoFile);
-      } catch (_renErr) {
-        await fs.promises.writeFile(autoFile, json, 'utf8');
-        try { await fs.promises.unlink(tmpFile); } catch (_) { }
-      }
+      const scById = new Map((Array.isArray(appState.scenarios) ? appState.scenarios : []).filter(s => s && s.id != null).map(s => [String(s.id), s]));
+      const snapGens = new Map();
+      const writeItems = [];
+      const idsToWrite = new Set(pendingDiskDirtyIds);
       if (forceOverwriteAll === true) {
-        lastRotationTime = Date.now();
-        for (let i = 1; i <= 3; i++) {
-          const bf = path.join(DATA_ROOT, `backup_${i}.json`);
-          try { await fs.promises.copyFile(autoFile, bf); }
-          catch (e) {
-            try { await fs.promises.writeFile(bf, json, 'utf8'); } catch (e2) { logSoft(`forceRot b${i}`, e2 || e); }
+        scById.forEach((sc, sid) => { if (sc._detailHydrated === true) idsToWrite.add(sid); });
+      }
+      idsToWrite.forEach(sid => {
+        const sc = scById.get(sid);
+        // 最重要ガード：_detailHydrated === true のシナリオのみ個別ファイルへ書き出す
+        if (!sc || sc._detailHydrated !== true) return;
+        if (!scenarioDetailFilePath(sid)) return;
+        snapGens.set(sid, scenarioDirtyGen.get(sid) || 0);
+        const detJson = typeof serializeScenarioDetail === 'function' ? serializeScenarioDetail(sc, { forDisk: true }) : serializeStateForDisk(extractScenarioDetail(sc));
+        writeItems.push({ sid, sc, json: detJson });
+      });
+      const delItems = [...pendingDiskDeletedIds];
+      const indexJson = typeof serializeIndexState === 'function' ? serializeIndexState(appState, { forDisk: true }) : serializeStateForDisk(appState);
+      await persistChain;
+
+      const CONC = 8;
+      let idx = 0;
+      await Promise.all(Array.from({ length: Math.min(CONC, writeItems.length) }, async () => {
+        while (idx < writeItems.length) {
+          const item = writeItems[idx++];
+          await writeScenarioDetailFileAsync(item.sid, item.json, item.sc);
+          if ((scenarioDirtyGen.get(item.sid) || 0) === snapGens.get(item.sid)) {
+            pendingDiskDirtyIds.delete(item.sid);
           }
         }
+      }));
+      for (let i = 0; i < delItems.length; i++) {
+        const delId = delItems[i];
+        await deleteScenarioDetailFilesAsync(delId);
+        pendingDiskDeletedIds.delete(delId);
+      }
+      await writeFileAtomicAsync(path.join(DATA_ROOT, INDEX_STATE_FILENAME), indexJson);
+      dirtyGlobalMeta = false;
+
+      if (forceOverwriteAll === true) {
+        const fullJson = await buildFullAppStateJson({ excludeDocTexts: true });
+        const gzBytes = await diskGzipAsync(fullJson);
+        lastRotationTime = Date.now();
+        for (let i = 1; i <= 3; i++) {
+          const bf = path.join(DATA_ROOT, `backup_${i}.json.gz`);
+          try { await writeFileAtomicAsync(bf, gzBytes); } catch (e2) { logSoft(`forceRot b${i}`, e2); }
+        }
+        await cleanupLegacyUncompressedDiskBackupsAsync();
+        diskChangesSinceBackup = false;
       }
     } catch (e) { console.error('[diskAutosave] 保存失敗', e); }
     finally {
@@ -274,6 +1198,19 @@
   window.rotateDiskBackups = rotateDiskBackups;
   window.scheduleDiskAutosave = scheduleDiskAutosave;
   window.saveDiskAutosaveNow = saveDiskAutosaveNow;
+
+  // Electron版：3世代バックアップの非同期ローテーション（起動後アイドル時＋15分間隔で変更があった場合のみ実行）
+  if (typeof window !== 'undefined' && IS_ELECTRON && fs && DATA_ROOT) {
+    const _schedulePeriodicBackup = () => {
+      setTimeout(() => { void rotateDiskBackups(false); }, 15000);
+      setInterval(() => {
+        if (diskChangesSinceBackup) void rotateDiskBackups(false);
+      }, 15 * 60 * 1000);
+    };
+    if (window.appReady && typeof window.appReady.then === 'function') {
+      window.appReady.then(_schedulePeriodicBackup);
+    }
+  }
 
   function _normCatName(c) {
     if (window.CCFModel && typeof CCFModel.normalizeStandardCat === 'function') return CCFModel.normalizeStandardCat(c);
@@ -401,14 +1338,40 @@
     if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(appState);
     if (appState.history && appState.history.length > 500) appState.history = appState.history.slice(-500);
     (() => {
-      const rest = serializeState({ ...appState, scenarios: [] });
-      if (scJsonCache === null) { stampScenarios(opts); scJsonCache = serializeState(appState.scenarios); }
-      const scJson = scJsonCache;
-      if (scJson && scJson.length > 2 * 1024 * 1024) scJsonCache = null;
-      const json = rest.replace('"scenarios":[]', () => '"scenarios":' + scJson);
-      lastSerializedStateJson = json;
-      lastSerializedStateDirty = false;
-      return persistChain.then(() => window.idbSetRaw('state', json)).finally(() => { scJsonCache = null; });
+      stampScenarios(opts);
+      const scById = new Map((Array.isArray(appState.scenarios) ? appState.scenarios : []).filter(s => s && s.id != null).map(s => [String(s.id), s]));
+      const detailPuts = [];
+      const snapGens = new Map();
+      pendingIdbDirtyIds.forEach(sid => {
+        const sc = scById.get(sid);
+        // 最重要ガード：_detailHydrated === true のシナリオのみ個別詳細ストアへ保存（未ロードシナリオの空上書きを絶対防止）
+        if (!sc || sc._detailHydrated !== true) return;
+        snapGens.set(sid, scenarioDirtyGen.get(sid) || 0);
+        const detJson = typeof serializeScenarioDetail === 'function'
+          ? serializeScenarioDetail(sc, { forDisk: false })
+          : serializeState(typeof extractScenarioDetail === 'function' ? extractScenarioDetail(sc) : sc);
+        detailPuts.push({ id: sid, json: detJson });
+      });
+      const detailDeletes = [...pendingIdbDeletedIds];
+      const indexJson = typeof serializeIndexState === 'function'
+        ? serializeIndexState(appState, { forDisk: false })
+        : serializeState(appState);
+      lastSerializedStateJson = null;
+      lastSerializedStateDirty = true;
+      scJsonCache = null;
+      return persistChain.then(async () => {
+        if (detailPuts.length || detailDeletes.length) {
+          await idbBatchScenarioDetails(detailPuts, detailDeletes);
+        }
+        await idbPut('kv', INDEX_STATE_KV_KEY, indexJson);
+        await idbPut('kv', SPLIT_MIGRATED_KV_KEY, { version: 2, updatedAt: Date.now() });
+        detailPuts.forEach(item => {
+          if ((scenarioDirtyGen.get(item.id) || 0) === snapGens.get(item.id)) {
+            pendingIdbDirtyIds.delete(item.id);
+          }
+        });
+        detailDeletes.forEach(did => pendingIdbDeletedIds.delete(did));
+      });
     })()
       .then(() => { try { localStorage.removeItem('discord_forum_tool_data_v1'); } catch (e) { logSoft('saveStateNow', e); } }) // 旧保存先を整理
       .catch((e) => {
@@ -500,19 +1463,39 @@
   }
   window.trimScenarioDocTextsToBudget = trimScenarioDocTextsToBudget;
 
+  function buildSyncReadyStateSnapshot(srcState) {
+    if (!srcState || typeof srcState !== 'object' || !Array.isArray(srcState.scenarios)) return srcState;
+    let needsClone = false;
+    for (let i = 0; i < srcState.scenarios.length; i++) {
+      const sc = srcState.scenarios[i];
+      if (sc && sc._detailHydrated === false) { needsClone = true; break; }
+    }
+    if (!needsClone) return srcState;
+    const nextScs = srcState.scenarios.map(sc => {
+      if (!sc || typeof sc !== 'object' || sc._detailHydrated !== false) return sc;
+      const det = sc.id != null ? getCachedOrSyncDetail(sc.id) : null;
+      if (det && typeof det === 'object') {
+        // メモリ上の軽量インデックスは汚さず、同期用の一時コピーにのみ個別詳細を合成する
+        return Object.assign({}, sc, det, { _detailHydrated: true });
+      }
+      return sc;
+    });
+    return Object.assign({}, srcState, { scenarios: nextScs });
+  }
   function sanitizeForCloudSync(srcState) {
     if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(srcState);
     if (srcState === appState) {
       stampScenarios();
     } else if (srcState && Array.isArray(srcState.scenarios)) {
       srcState.scenarios.forEach(sc => {
-        if (!sc || !sc.id) return;
+        if (!sc || !sc.id || sc._detailHydrated === false) return;
         if (!Array.isArray(sc.assetCatalog) || scSigs.get(sc.id) !== sigOf(sc)) {
           syncScenarioAssetCatalog(sc);
         }
       });
     }
-    const o = JSON.parse(serializeState(srcState));
+    const hydratedSnapshot = buildSyncReadyStateSnapshot(srcState);
+    const o = JSON.parse(serializeState(hydratedSnapshot));
     if (typeof o.botAvatarData === 'string' && o.botAvatarData) {
       o.botAvatarData = urlToRef(o.botAvatarData);
       if (o.botAvatarData.length > 32768 && !o.botAvatarData.startsWith('@img:')) o.botAvatarData = '';
@@ -532,7 +1515,11 @@
           });
         }
         if (Array.isArray(sc.fullBlockData)) {
-          sc.fullBlockData.forEach(b => { if (b && typeof b === 'object') delete b.file; });
+          sc.fullBlockData.forEach(b => {
+            if (!b || typeof b !== 'object') return;
+            delete b.file;
+            if (Array.isArray(b.subItems)) b.subItems.forEach(s => { if (s && typeof s === 'object') delete s.file; });
+          });
         }
         if (Array.isArray(sc.ccfRooms)) sc.ccfRooms.forEach(cleanCcfRoomForCloud);
         trimScenarioDocTextsToBudget(sc, 600000);
@@ -542,11 +1529,21 @@
     if (Array.isArray(o.unlinkedCcfRooms)) o.unlinkedCcfRooms.forEach(cleanCcfRoomForCloud);
     delete o.watchFolders;
     if (o.cloudSettings && typeof o.cloudSettings === 'object') {
+      const rawPdfLim = o.cloudSettings.excludeLargePdfOverMB;
+      const pdfLim = (rawPdfLim === 0 || rawPdfLim === false || rawPdfLim === '0')
+        ? 0
+        : (Number.isFinite(Number(rawPdfLim)) && Number(rawPdfLim) > 0 ? Math.min(500, Math.round(Number(rawPdfLim))) : 20);
+      const rawImgMode = o.cloudSettings.imageCompressMode;
+      const compressWebp = (rawImgMode === 'high_orig' || rawImgMode === 'compact' || rawImgMode === 'none')
+        ? (rawImgMode !== 'none')
+        : (o.cloudSettings.compressImagesWebp !== false);
       const nextCs = {
         syncFirestoreText: o.cloudSettings.syncFirestoreText !== false,
         syncGDriveAssets: o.cloudSettings.syncGDriveAssets !== false,
-        compressImagesWebp: o.cloudSettings.compressImagesWebp !== false,
+        compressImagesWebp: compressWebp,
         uploadScope: o.cloudSettings.uploadScope === 'all' ? 'all' : 'edited_only',
+        excludeRawDistributionZip: o.cloudSettings.excludeRawDistributionZip !== false,
+        excludeLargePdfOverMB: pdfLim,
         webAssetSyncMode: (o.cloudSettings.webAssetSyncMode === 'auto_all' || o.cloudSettings.webAssetSyncMode === 'manual') ? o.cloudSettings.webAssetSyncMode : 'edited_only'
       };
       if (o.cloudSettings.gdriveBridgeToken) {
@@ -559,7 +1556,24 @@
     if (Array.isArray(o.history) && o.history.length > 300) o.history = o.history.slice(-300);
     return o;
   }
-  window.getAppStateForSync = opts => (opts && opts.forCloud) ? sanitizeForCloudSync(appState) : JSON.parse(serializeState(appState));
+  window.getAppStateForSync = opts => {
+    if (opts && opts.forCloud) return sanitizeForCloudSync(appState);
+    return JSON.parse(serializeState(buildSyncReadyStateSnapshot(appState)));
+  };
+  window.getDirtyHydratedScenariosForCloud = () => {
+    const out = [];
+    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return out;
+    appState.scenarios.forEach(sc => {
+      if (!sc || sc.id == null) return;
+      if (sc._detailHydrated === true && dirtyScenarioIds.has(String(sc.id))) {
+        const sanitized = sanitizeForCloudSync({ ...appState, scenarios: [sc] });
+        if (sanitized && Array.isArray(sanitized.scenarios) && sanitized.scenarios[0]) {
+          out.push(sanitized.scenarios[0]);
+        }
+      }
+    });
+    return out;
+  };
 
   function fmtConflictDate(ts) {
     const d = new Date(Number(ts) || Date.now());
@@ -685,6 +1699,21 @@
 
     const isCloudBlobPtr = v => !!(v && typeof v === 'object' && !Array.isArray(v) && typeof v.__cloudBlob === 'string' && v.__cloudBlob);
     const isEmptyOrUnset = v => v === undefined || v === null || (Array.isArray(v) && v.length === 0);
+    const memUnhydratedIds = new Set(
+      (typeof appState !== 'undefined' && Array.isArray(appState.scenarios) ? appState.scenarios : [])
+        .filter(s => s && s.id != null && s._detailHydrated === false)
+        .map(s => String(s.id))
+    );
+    const hasAnyDetailField = scObj => {
+      if (!scObj || typeof scObj !== 'object') return false;
+      const dKeys = typeof SCENARIO_DETAIL_KEYS !== 'undefined' ? SCENARIO_DETAIL_KEYS : [];
+      for (let i = 0; i < dKeys.length; i++) {
+        const v = scObj[dKeys[i]];
+        if (Array.isArray(v) && v.length > 0) return true;
+        if (v && typeof v === 'object' && !Array.isArray(v) && v.__cloudBlob) return true;
+      }
+      return false;
+    };
 
     if (Array.isArray(merged.scenarios)) {
       merged.scenarios.forEach(sc => {
@@ -693,6 +1722,20 @@
         const findDedup = map => (dk && map.has(dk)) ? (map.get(dk).find(cand => canMerge(sc, cand)) || null) : null;
         const scL = locScMap.get(sc.id) || findDedup(locDedupMap);
         const scR = remScMap.get(sc.id) || findDedup(remDedupMap);
+        const locDetailMissing = !!(scL && memUnhydratedIds.has(String(scL.id)) && !hasAnyDetailField(scL));
+        if (locDetailMissing && scR) {
+          // 未ロードのローカル側が空詳細でリモートの詳細フィールドを上書きしないよう保護
+          const dKeys = typeof SCENARIO_DETAIL_KEYS !== 'undefined' ? SCENARIO_DETAIL_KEYS : [];
+          for (let i = 0; i < dKeys.length; i++) {
+            const dk2 = dKeys[i];
+            if (Object.prototype.hasOwnProperty.call(scR, dk2) && scR[dk2] !== undefined) {
+              sc[dk2] = scR[dk2];
+            }
+          }
+        } else if (locDetailMissing && !scR) {
+          // ローカル専用かつ未ロードのシナリオは既存の個別詳細ストアを保持させる
+          sc._preserveStoredDetail = true;
+        }
         if (scL && scR) {
           if (isCloudBlobPtr(scL.ccfRooms) && isEmptyOrUnset(scR.ccfRooms)) {
             sc.ccfRooms = scL.ccfRooms;
@@ -796,6 +1839,16 @@
         baseCs.folderSyncEnabled = !!loc.cloudSettings.folderSyncEnabled;
         baseCs.localSyncPath = String(loc.cloudSettings.localSyncPath || '');
         baseCs.webDirName = String(loc.cloudSettings.webDirName || '');
+        if (loc.cloudSettings.imageCompressMode === 'high_orig' || loc.cloudSettings.imageCompressMode === 'compact' || loc.cloudSettings.imageCompressMode === 'none') {
+          baseCs.imageCompressMode = loc.cloudSettings.imageCompressMode;
+          baseCs.compressImagesWebp = baseCs.imageCompressMode !== 'none';
+        }
+        if (typeof loc.cloudSettings.excludePdfFromCloudPack === 'boolean') {
+          baseCs.excludePdfFromCloudPack = loc.cloudSettings.excludePdfFromCloudPack;
+        }
+        if (typeof loc.cloudSettings.excludeAudioFromCloudPack === 'boolean') {
+          baseCs.excludeAudioFromCloudPack = loc.cloudSettings.excludeAudioFromCloudPack;
+        }
       }
       const lExp = Number(lCs.gdriveBridgeExpiresAt) || 0;
       const rExp = Number(rCs.gdriveBridgeExpiresAt) || 0;
@@ -819,7 +1872,7 @@
   const scSigs = new Map();
   const sigOf = sc => {
     const raw = JSON.stringify(sc, (k, v) => {
-      if (k === 'updatedAt' || k === 'cloudKeepAssets' || k === 'detailEdited') return undefined;
+      if (k === 'updatedAt' || k === 'cloudKeepAssets' || k === 'detailEdited' || k === '_detailHydrated' || k === '_preserveStoredDetail') return undefined;
       if (k === 'docTexts' && Array.isArray(v)) {
         return v.map(d => (d && typeof d === 'object')
           ? { id: d.id || '', name: d.name || '', len: (d.text || '').length, extractedAt: d.extractedAt || 0 }
@@ -838,6 +1891,7 @@
     if (!onlyIds) {
       scSigs.clear();
       (appState.scenarios || []).forEach(sc => { if (sc && sc.id) scSigs.set(sc.id, sigOf(sc)); });
+      syncKnownScenarioIds();
       return;
     }
     const idSet = new Set([...onlyIds].map(String));
@@ -847,15 +1901,30 @@
         scSigs.set(sc.id, sigOf(sc));
       }
     });
+    syncKnownScenarioIds();
   }
   window.primeScenarioSigs = primeScenarioSigs;
   function stampScenarios(opts) {
     const allowDetailEdited = !(opts && opts.skipDetailEdited) && suppressDetailEditedCount === 0;
+    const currentIds = new Set();
     appState.scenarios.forEach(sc => {
       if (!sc || !sc.id) return;
+      const sid = String(sc.id);
+      currentIds.add(sid);
+      const isHydrated = sc._detailHydrated !== false;
       const g = sigOf(sc);
       const hadPrev = scSigs.has(sc.id);
       const changed = scSigs.get(sc.id) !== g;
+      if (!isHydrated) {
+        // 未ロードシナリオは軽量インデックス変更のみ検知し、assetCatalog再計算や個別詳細の上書きマークは絶対に行わない
+        if (changed) {
+          sc.updatedAt = nowTs();
+          if (hadPrev && allowDetailEdited) sc.detailEdited = true;
+          scSigs.set(sc.id, sigOf(sc));
+          diskChangesSinceBackup = true;
+        }
+        return;
+      }
       const needsCatalog = !Array.isArray(sc.assetCatalog) || changed;
       if (needsCatalog) {
         syncScenarioAssetCatalog(sc);
@@ -863,19 +1932,31 @@
       if (changed) {
         sc.updatedAt = nowTs();
         if (hadPrev && allowDetailEdited) sc.detailEdited = true;
+        if (typeof computeScenarioUsedAssetIds === 'function') {
+          sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+        }
+        markScenarioDirty(sid);
+      } else if (!Array.isArray(sc.usedAssetIds) && typeof computeScenarioUsedAssetIds === 'function') {
+        sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
       }
       if (changed || needsCatalog) {
         scSigs.set(sc.id, sigOf(sc));
       }
     });
+    // 削除されたシナリオIDを自動検出して個別詳細ストアの削除キューへ登録
+    knownScenarioIds.forEach(oldId => {
+      if (!currentIds.has(oldId)) {
+        markScenarioDeleted(oldId);
+      }
+    });
+    knownScenarioIds.clear();
+    currentIds.forEach(id => knownScenarioIds.add(id));
   }
-  window.deduplicateScenariosInPlace = function (opts) {
-    const o = opts || {};
-    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios) || appState.scenarios.length < 2) return 0;
+  function _collectDedupPlan() {
+    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios) || appState.scenarios.length < 2) return null;
     const dkOf = typeof window.getScenarioDedupKey === 'function' ? window.getScenarioDedupKey : () => '';
     const pkOf = typeof window.getScenarioSourcePathKey === 'function' ? window.getScenarioSourcePathKey : () => '';
     const canMerge = typeof window.canAutoMergeScenarios === 'function' ? window.canAutoMergeScenarios : () => true;
-    const mergeRec = typeof window.mergeScenarioRecords === 'function' ? window.mergeScenarioRecords : (a, b) => ({ ...b, ...a });
     const scoreSc = (sc, idx) => {
       if (!sc) return -1;
       const posted = (sc.postedChannels && sc.postedChannels.length > 0) ? 10000 : 0;
@@ -898,13 +1979,11 @@
       }
       groups.get(gKey).push({ sc, idx });
     });
-    const ts = typeof nowTs === 'function' ? nowTs() : Date.now();
-    const nextList = [];
-    let removedCount = 0;
+    const clusterPlan = [];
     orderKeys.forEach(gKey => {
       const arr = groups.get(gKey);
       if (arr.length === 1) {
-        nextList.push(arr[0].sc);
+        clusterPlan.push({ items: [arr[0].sc] });
         return;
       }
       arr.sort((a, b) => scoreSc(b.sc, b.idx) - scoreSc(a.sc, a.idx));
@@ -912,32 +1991,55 @@
       arr.forEach(item => {
         const sc = item.sc;
         const hit = clusters.find(c => canMerge(c.lead, sc));
-        if (hit) {
-          hit.items.push(sc);
-        } else {
-          clusters.push({ lead: sc, items: [sc] });
-        }
+        if (hit) hit.items.push(sc);
+        else clusters.push({ lead: sc, items: [sc] });
       });
-      clusters.forEach(c => {
-        if (c.items.length === 1) {
-          nextList.push(c.items[0]);
+      clusters.forEach(c => clusterPlan.push(c));
+    });
+    return clusterPlan;
+  }
+  function _applyDedupClusters(clusterPlan, opts) {
+    const o = opts || {};
+    const mergeRec = typeof window.mergeScenarioRecords === 'function' ? window.mergeScenarioRecords : (a, b) => ({ ...b, ...a });
+    const ts = typeof nowTs === 'function' ? nowTs() : Date.now();
+    const nextList = [];
+    let removedCount = 0;
+    clusterPlan.forEach(c => {
+      if (c.items.length === 1) {
+        nextList.push(c.items[0]);
+        return;
+      }
+      if (!o.allowUnhydratedSync) {
+        c.items.forEach(it => {
+          if (it && it.id && it._detailHydrated === false) ensureScenarioHydratedSync(it.id);
+        });
+        if (c.items.some(it => it && it._detailHydrated === false)) {
+          // 未ロードのWebシナリオを中身欠落のまま統合しないよう保護
+          c.items.forEach(it => nextList.push(it));
           return;
         }
-        let primary = c.items[0];
-        for (let i = 1; i < c.items.length; i++) {
-          const sec = c.items[i];
-          primary = mergeRec(primary, sec, { preferBase: true });
-          if (sec.id && sec.id !== primary.id) {
-            (appState.deletedScenarios = appState.deletedScenarios || {})[sec.id] = ts;
-            if (typeof currentScenarioId !== 'undefined' && currentScenarioId === sec.id) {
-              currentScenarioId = primary.id;
-            }
+      }
+      let primary = c.items[0];
+      for (let i = 1; i < c.items.length; i++) {
+        const sec = c.items[i];
+        primary = mergeRec(primary, sec, { preferBase: true });
+        if (sec.id && sec.id !== primary.id) {
+          (appState.deletedScenarios = appState.deletedScenarios || {})[sec.id] = ts;
+          markScenarioDeleted(sec.id);
+          if (typeof currentScenarioId !== 'undefined' && currentScenarioId === sec.id) {
+            currentScenarioId = primary.id;
           }
-          removedCount++;
         }
-        primary.updatedAt = ts;
-        nextList.push(primary);
-      });
+        removedCount++;
+      }
+      primary.updatedAt = ts;
+      if (primary._detailHydrated !== false && primary.id) {
+        if (typeof computeScenarioUsedAssetIds === 'function') {
+          primary.usedAssetIds = computeScenarioUsedAssetIds(primary);
+        }
+        markScenarioDirty(primary.id);
+      }
+      nextList.push(primary);
     });
     if (removedCount > 0) {
       appState.scenarios = nextList;
@@ -953,12 +2055,34 @@
       }
     }
     return removedCount;
+  }
+  window.deduplicateScenariosInPlace = function (opts) {
+    const plan = _collectDedupPlan();
+    if (!plan) return 0;
+    return _applyDedupClusters(plan, opts);
+  };
+  window.deduplicateScenariosInPlaceAsync = async function (opts) {
+    const plan = _collectDedupPlan();
+    if (!plan) return 0;
+    const needIds = [];
+    plan.forEach(c => {
+      if (c.items.length > 1) {
+        c.items.forEach(it => {
+          if (it && it.id && it._detailHydrated === false) needIds.push(String(it.id));
+        });
+      }
+    });
+    if (needIds.length) {
+      await ensureScenariosHydratedBatch(needIds, { chunkSize: 20 });
+    }
+    return _applyDedupClusters(plan, opts);
   };
   if (typeof window !== 'undefined') {
     const _runStartupDedup = () => {
       try {
-        const n = window.deduplicateScenariosInPlace();
-        if (n > 0 && typeof toast === 'function') toast(`🧹 重複シナリオ ${n}件を自動統合しました`);
+        void window.deduplicateScenariosInPlaceAsync().then(n => {
+          if (n > 0 && typeof toast === 'function') toast(`🧹 重複シナリオ ${n}件を自動統合しました`);
+        }).catch(e => logSoft('startupDedup', e));
       } catch (e) { logSoft('startupDedup', e); }
     };
     let _startupPurgeDone = false;
@@ -989,17 +2113,44 @@
       document.addEventListener('click', e => {
         const btn = e.target && e.target.closest ? e.target.closest('[data-lib-act="cleanup-scenarios"]') : null;
         if (!btn) return;
-        const n = window.deduplicateScenariosInPlace();
-        if (n > 0 && typeof toast === 'function') toast(`🧹 重複シナリオ ${n}件を自動統合しました`);
+        void window.deduplicateScenariosInPlaceAsync().then(n => {
+          if (n > 0 && typeof toast === 'function') toast(`🧹 重複シナリオ ${n}件を自動統合しました`);
+        }).catch(er => logSoft('cleanupClickDedup', er));
       }, true);
     }
   }
   window.applyMergedState = async (m, opts) => {   // クラウドとの統合結果を、画面を再読み込みせずに反映する
     const prevWatch = appState.watchFolders;
     const prevCloudSettings = appState.cloudSettings ? { ...appState.cloudSettings } : null;
+    const prevIds = new Set((Array.isArray(appState.scenarios) ? appState.scenarios : []).filter(s => s && s.id != null).map(s => String(s.id)));
+    const preserveDetailIds = new Set(
+      (Array.isArray(m && m.scenarios) ? m.scenarios : [])
+        .filter(s => s && s.id != null && s._preserveStoredDetail === true)
+        .map(s => String(s.id))
+    );
     // クラウドから来たデータは、画面のHTMLに入る前に、必ず形を整える（細工された値による属性注入などを防ぐ）
     m = sanitizeImported({ ...m, scenarios: Array.isArray(m.scenarios) ? m.scenarios : [], channels: Array.isArray(m.channels) ? m.channels : [], history: Array.isArray(m.history) ? m.history : [], formats: m.formats !== undefined ? m.formats : appState.formats, imageCategories: m.imageCategories !== undefined ? m.imageCategories : appState.imageCategories, imageAssets: m.imageAssets !== undefined ? m.imageAssets : appState.imageAssets, unlinkedCcfRooms: m.unlinkedCcfRooms !== undefined ? m.unlinkedCcfRooms : appState.unlinkedCcfRooms, unlinkedCcfActiveRoomId: m.unlinkedCcfActiveRoomId !== undefined ? m.unlinkedCcfActiveRoomId : appState.unlinkedCcfActiveRoomId }) || m;
     appState.scenarios = m.scenarios; appState.channels = m.channels; appState.history = m.history; appState.deletedScenarios = m.deletedScenarios || {}; appState.deletedChannels = m.deletedChannels || appState.deletedChannels || {}; appState.historyClearedAt = m.historyClearedAt || appState.historyClearedAt; appState.formats = m.formats || appState.formats; appState.imageCategories = m.imageCategories || appState.imageCategories; appState.imageAssets = m.imageAssets || appState.imageAssets;
+    const nextIdSet = new Set();
+    (appState.scenarios || []).forEach(sc => {
+      if (!sc || sc.id == null) return;
+      const sid = String(sc.id);
+      nextIdSet.add(sid);
+      delete sc._preserveStoredDetail;
+      if (preserveDetailIds.has(sid)) {
+        // 未ロードのまま保護指定されたローカル専用シナリオは詳細ストアを上書きさせない
+        sc._detailHydrated = false;
+      } else {
+        sc._detailHydrated = true;
+        if (typeof computeScenarioUsedAssetIds === 'function') {
+          sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+        }
+        markScenarioDirty(sid);
+      }
+    });
+    prevIds.forEach(oldId => {
+      if (!nextIdSet.has(oldId)) markScenarioDeleted(oldId);
+    });
     if (m.watchFolders && typeof m.watchFolders === 'object' && (m.watchFolders.commonRoot || m.watchFolders.scenarioRoot)) {
       appState.watchFolders = { commonRoot: String(m.watchFolders.commonRoot || ''), scenarioRoot: String(m.watchFolders.scenarioRoot || '') };
     } else if (prevWatch) {
@@ -1017,6 +2168,19 @@
         nextCs.folderSyncEnabled = !!prevCloudSettings.folderSyncEnabled;
         nextCs.localSyncPath = prevCloudSettings.localSyncPath || '';
         nextCs.webDirName = prevCloudSettings.webDirName || '';
+        if (
+          !(m.cloudSettings.imageCompressMode === 'high_orig' || m.cloudSettings.imageCompressMode === 'compact' || m.cloudSettings.imageCompressMode === 'none') &&
+          (prevCloudSettings.imageCompressMode === 'high_orig' || prevCloudSettings.imageCompressMode === 'compact' || prevCloudSettings.imageCompressMode === 'none')
+        ) {
+          nextCs.imageCompressMode = prevCloudSettings.imageCompressMode;
+          nextCs.compressImagesWebp = nextCs.imageCompressMode !== 'none';
+        }
+        if (typeof m.cloudSettings.excludePdfFromCloudPack !== 'boolean') {
+          nextCs.excludePdfFromCloudPack = !!prevCloudSettings.excludePdfFromCloudPack;
+        }
+        if (typeof m.cloudSettings.excludeAudioFromCloudPack !== 'boolean') {
+          nextCs.excludeAudioFromCloudPack = !!prevCloudSettings.excludeAudioFromCloudPack;
+        }
         if (!nextCs.gdriveBridgeToken && prevCloudSettings.gdriveBridgeToken) {
           nextCs.gdriveBridgeToken = prevCloudSettings.gdriveBridgeToken;
           nextCs.gdriveBridgeExpiresAt = Number(prevCloudSettings.gdriveBridgeExpiresAt) || 0;
@@ -1042,6 +2206,8 @@
       appState.cloudSettings = prevCloudSettings;
     }
     if (Array.isArray(m.unlinkedCcfRooms)) { appState.unlinkedCcfRooms = m.unlinkedCcfRooms; appState.unlinkedCcfActiveRoomId = m.unlinkedCcfActiveRoomId || (m.unlinkedCcfRooms[0] ? m.unlinkedCcfRooms[0].id : null); }
+    if (Array.isArray(m.commonCats)) { appState.commonCats = m.commonCats; }
+    markGlobalMetaDirty();
     if (typeof renderFormatList === 'function') renderFormatList();
     ensureChannelIds(); appState.scenarios.forEach(x => { if (!x.id) x.id = uid(); }); appState.scenarios.forEach(normalizePosted);
     if (typeof cleanStaleBlobUrls === 'function') cleanStaleBlobUrls(appState, { forceClear: true });
@@ -1078,18 +2244,31 @@
     if (typeof requestImage === 'function' && typeof appState.botAvatarData === 'string' && appState.botAvatarData.startsWith('@img:')) {
       requestImage(appState.botAvatarData.slice(5));
     }
+    try { if (window.CommonAssets && typeof window.CommonAssets.invalidate === 'function') window.CommonAssets.invalidate(); } catch (_) { }
+    try {
+      if (window.CCF && CCF.assets) {
+        if (typeof CCF.assets.invalidateUnified === 'function') CCF.assets.invalidateUnified(null, true);
+        if (typeof CCF.assets.invalidateUsage === 'function') CCF.assets.invalidateUsage();
+      }
+    } catch (_) { }
     saveState(false, { skipCloud: !!(opts && opts.fromCloud) });
-    populateScenarioDBSelect(); renderDBView(); renderHistoryTable(); renderChannelConfigList(); renderChannelCheckboxes(); updateTagCheckboxes();
-    if (typeof loadSettingsToUI === 'function') loadSettingsToUI();
-    if (typeof loadBotAvatarToUI === 'function') loadBotAvatarToUI();
-    if (typeof renderSidebarTags === 'function') renderSidebarTags();
-    if (typeof renderGalleryAll === 'function') renderGalleryAll();
-    if (window.CCF && CCF.library && typeof CCF.library.restore === 'function') CCF.library.restore();
-    if (window.CCF && typeof CCF.onCloudSyncApplied === 'function') CCF.onCloudSyncApplied();
-    if (window.CloudSync && typeof window.CloudSync.renderSettingsUI === 'function') window.CloudSync.renderSettingsUI();
+    if (!isInSaveBatch()) {
+      populateScenarioDBSelect(); renderDBView(); renderHistoryTable(); renderChannelConfigList(); renderChannelCheckboxes(); updateTagCheckboxes();
+      if (typeof loadSettingsToUI === 'function') loadSettingsToUI();
+      if (typeof loadBotAvatarToUI === 'function') loadBotAvatarToUI();
+      if (typeof renderSidebarTags === 'function') renderSidebarTags();
+      if (typeof renderGalleryAll === 'function') renderGalleryAll();
+      if (window.CCF && CCF.library && typeof CCF.library.restore === 'function') CCF.library.restore();
+      if (window.CCF && typeof CCF.onCloudSyncApplied === 'function') CCF.onCloudSyncApplied();
+      if (window.CloudSync && typeof window.CloudSync.renderSettingsUI === 'function') window.CloudSync.renderSettingsUI();
+    }
+    if (window.AppHistory && typeof window.AppHistory.syncBaseline === 'function') {
+      try { window.AppHistory.syncBaseline({ forceFull: true }); } catch (_) { }
+    }
   };
   async function exportData() {
-    const o = JSON.parse(serializeState(appState)); await persistChain;
+    const fullState = await buildFullExportState();
+    const o = JSON.parse(serializeState(fullState)); await persistChain;
     let json = JSON.stringify(o); const map = new Map();
     for (const m of json.matchAll(/@img:([a-z0-9]+)/g)) if (!map.has(m[1])) map.set(m[1], await window.idbImageDataUrl(m[1]));
     json = json.replace(/@img:([a-z0-9]+)/g, (m, h) => map.get(h) || m);
@@ -1111,44 +2290,56 @@
     reader.onload = evt => { (async () => {
       let parsed; try { parsed = sanitizeImported(JSON.parse(evt.target.result)); } catch (err) { e.target.value = ''; return toast('❌ エラー: 読み込めませんでした'); }
       e.target.value = ''; if (!parsed) return toast('❌ ファイルの形式が異なります。');
-      const base = window.getAppStateForSync(), { merged, summary: S } = mergeBackupInto(base, parsed);
+      const baseFull = await buildFullExportState();
+      const base = JSON.parse(serializeState(baseFull));
+      const { merged, summary: S } = mergeBackupInto(base, parsed);
       const choice = await appChoice('「' + file.name + '」の読み込み方を選んでください。\n\n【統合（追加・更新）】今のデータはそのままに、ファイルの内容を追加・更新します。\n' + mergeSummaryText(S).replace(/^/gm, '　') + '\n※設定（Bot名・アイコン・記号など）は今のままです。\n\n【置き換える】今のデータをファイルの内容で置き換えます。\n（どちらも、今のデータはバックアップとして残ります）',
         [{ label: '統合（追加・更新）', value: 'merge', kind: 'primary' }, { label: '置き換える', value: 'replace', kind: 'danger' }, { label: 'キャンセル', value: null }], { title: 'JSONの読み込み' });
       if (!choice) return;
-      const old = await window.idbGetRaw('state'); if (old) await window.idbSetRaw('state_backup', old);
+      const oldBackupJson = serializeState(baseFull);
+      if (oldBackupJson) await window.idbSetRaw('state_backup', oldBackupJson);
       if (choice === 'merge') {
-        await window.applyMergedState({
-          scenarios: merged.scenarios,
-          channels: merged.channels,
-          history: merged.history,
-          deletedScenarios: merged.deletedScenarios,
-          deletedChannels: merged.deletedChannels,
-          historyClearedAt: merged.historyClearedAt || base.historyClearedAt,
-          formats: merged.formats,
-          imageCategories: merged.imageCategories,
-          imageAssets: merged.imageAssets,
-          unlinkedCcfRooms: merged.unlinkedCcfRooms,
-          unlinkedCcfActiveRoomId: merged.unlinkedCcfActiveRoomId,
-          tagPresets: mergeTagNames(appState.tagPresets, parsed.tagPresets)
-        });
+        await runInSaveBatch(async () => {
+          await window.applyMergedState({
+            scenarios: merged.scenarios,
+            channels: merged.channels,
+            history: merged.history,
+            deletedScenarios: merged.deletedScenarios,
+            deletedChannels: merged.deletedChannels,
+            historyClearedAt: merged.historyClearedAt || base.historyClearedAt,
+            formats: merged.formats,
+            imageCategories: merged.imageCategories,
+            commonCats: merged.commonCats,
+            imageAssets: merged.imageAssets,
+            unlinkedCcfRooms: merged.unlinkedCcfRooms,
+            unlinkedCcfActiveRoomId: merged.unlinkedCcfActiveRoomId,
+            tagPresets: mergeTagNames(appState.tagPresets, parsed.tagPresets)
+          });
+        }, { forceRefresh: true });
+        renderChannelConfigList(); renderChannelCheckboxes(); updateTagCheckboxes();
+        if (typeof loadSettingsToUI === 'function') loadSettingsToUI();
+        if (typeof loadBotAvatarToUI === 'function') loadBotAvatarToUI();
+        if (window.CCF && CCF.library && typeof CCF.library.restore === 'function') CCF.library.restore();
+        if (window.CCF && typeof CCF.onCloudSyncApplied === 'function') CCF.onCloudSyncApplied();
+        if (window.CloudSync && typeof window.CloudSync.renderSettingsUI === 'function') window.CloudSync.renderSettingsUI();
         return toast('✅ 統合しました（シナリオ 追加' + S.scenAdded + '・更新' + S.scenUpdated + '／チャンネル 追加' + S.chAdded + '・更新' + S.chUpdated + '）');
       }
       _suppressDiskSaveOnUnload = true;
       const sanitized = typeof sanitizeStateObjectForDisk === 'function' ? sanitizeStateObjectForDisk(parsed) : parsed;
-      const nextJson = JSON.stringify(sanitized);
-      await window.idbSetRaw('state', nextJson); try { localStorage.setItem('discord_forum_tool_dirty', '1'); } catch (x) { logSoft('importData', x); }
-      if (IS_ELECTRON && fs && DATA_ROOT) {
-        try {
-          await rotateDiskBackups(true);
-          const autoFile = path.join(DATA_ROOT, 'autosave_state.json');
-          const tmpFile = autoFile + '.tmp';
-          fs.mkdirSync(DATA_ROOT, { recursive: true });
-          try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) { }
-          fs.writeFileSync(autoFile, nextJson, 'utf8');
-        } catch (diskErr) {
-          logSoft('importData disk write', diskErr);
+      (Array.isArray(sanitized.scenarios) ? sanitized.scenarios : []).forEach(sc => {
+        if (!sc) return;
+        if (!sc.id) sc.id = uid();
+        sc._detailHydrated = true;
+        if (typeof computeScenarioUsedAssetIds === 'function') {
+          sc.usedAssetIds = computeScenarioUsedAssetIds(sc, sanitized.imageAssets);
         }
+      });
+      await persistChain;
+      if (IS_ELECTRON && fs && DATA_ROOT) {
+        try { await rotateDiskBackups(true); } catch (diskErr) { logSoft('importData rotate', diskErr); }
       }
+      await replaceSplitStorageFromFullState(sanitized);
+      try { localStorage.setItem('discord_forum_tool_dirty', '1'); } catch (x) { logSoft('importData', x); }
       toast('✅ 設定データを復元しました。'); setTimeout(() => location.reload(), 1200);
     })(); };
     reader.readAsText(file);
@@ -1219,6 +2410,7 @@
       const i2 = appState.scenarios.findIndex(s => s.id === _id); if (i2 < 0) return;
       const removed = appState.scenarios.splice(i2, 1)[0];
       (appState.deletedScenarios = appState.deletedScenarios || {})[_id] = nowTs();
+      markScenarioDeleted(_id);
       saveState(); populateScenarioDBSelect(); renderDBView();
       if (typeof cleanupUnusedImages === 'function') cleanupUnusedImages();
       if (window.CCF && CCF.onScenarioDeleted) { try { CCF.onScenarioDeleted(String(_id), removed); } catch (e) { logSoft('deleteScenarioDB', e); } }
@@ -1242,12 +2434,336 @@
     try { await handlePostGuarded(e); } finally { _posting = false; }
   }
   async function handlePostGuarded(e) {
-    try { await handlePostInner(e); }
+    try {
+      if (typeof currentScenarioId !== 'undefined' && currentScenarioId) {
+        await ensureScenarioHydrated(currentScenarioId);
+      }
+      await handlePostInner(e);
+    }
     catch (err) {
       console.error(err);
       const b = document.getElementById('submitBtn'); if (b) { b.disabled = false; b.innerText = "🚀 Discordフォーラムに投稿する"; }
       toast('❌ 投稿中にエラーが発生しました: ' + (err && err.message || err));
     }
+  }
+
+  // ---- 「Discord投稿・編集」シナリオ選択・コピー前のオンデマンドハイドレーション ----
+  let _loadScHydrateSeq = 0;
+  if (typeof loadScenarioFromDB === 'function') {
+    const _origLoadScenarioFromDB = loadScenarioFromDB;
+    loadScenarioFromDB = function (idx) {
+      if (idx === '' || idx == null) return _origLoadScenarioFromDB(idx);
+      const _k = String(idx);
+      let _i = (appState.scenarios || []).findIndex(s => s && String(s.id) === _k);
+      if (_i < 0 && /^\d+$/.test(_k)) _i = Number(_k);
+      const sc = appState.scenarios && appState.scenarios[_i];
+      if (sc && sc._detailHydrated === false) {
+        ensureScenarioHydratedSync(sc.id);
+        if (sc._detailHydrated === false) {
+          const reqSeq = ++_loadScHydrateSeq;
+          return ensureScenarioHydrated(sc.id).then(() => {
+            if (reqSeq !== _loadScHydrateSeq) return;
+            return _origLoadScenarioFromDB(sc.id);
+          });
+        }
+      }
+      return _origLoadScenarioFromDB(idx);
+    };
+    window.loadScenarioFromDB = loadScenarioFromDB;
+  }
+  if (typeof copyPostContent === 'function') {
+    const _origCopyPostContent = copyPostContent;
+    copyPostContent = async function () {
+      if (typeof currentScenarioId !== 'undefined' && currentScenarioId) {
+        await ensureScenarioHydrated(currentScenarioId);
+      }
+      return await _origCopyPostContent();
+    };
+    window.copyPostContent = copyPostContent;
+  }
+
+  // ---- 2層データ構造対応 appInit（初回自動退避＆自動分割移行・以降は軽量インデックス優先読込） ----
+  async function appInit() {
+    let saved = null;
+    let loadedFromSplitIndex = false;
+    let needsSplitMigration = false;
+    let legacyRawForBackup = null;
+    await new Promise(r => setTimeout(r, 0));
+
+    if (IS_ELECTRON && fs && DATA_ROOT) {
+      const indexFile = path.join(DATA_ROOT, INDEX_STATE_FILENAME);
+      const autoFile = path.join(DATA_ROOT, 'autosave_state.json');
+      try {
+        if (fs.existsSync(indexFile)) {
+          saved = await fs.promises.readFile(indexFile, 'utf8');
+          loadedFromSplitIndex = true;
+        }
+      } catch (e) { logSoft('appInit index read', e); }
+
+      if (!saved) {
+        try {
+          if (fs.existsSync(autoFile)) {
+            // 初回2層移行前：元の autosave_state.json を削除せず backup_before_split_v2.json として別名退避（既にあれば上書きしない）
+            const preSplitBackup = path.join(DATA_ROOT, PRE_SPLIT_BACKUP_FILENAME);
+            try {
+              if (!fs.existsSync(preSplitBackup)) {
+                await fs.promises.copyFile(autoFile, preSplitBackup);
+              }
+            } catch (bkErr) { logSoft('appInit pre-split backup copy', bkErr); }
+            saved = await fs.promises.readFile(autoFile, 'utf8');
+            legacyRawForBackup = saved;
+            needsSplitMigration = true;
+          }
+        } catch (e) { logSoft('appInit disk read', e); }
+      }
+    }
+
+    if (!saved) {
+      try {
+        const splitFlag = await window.idbGetRaw(SPLIT_MIGRATED_KV_KEY);
+        const idxRaw = await window.idbGetRaw(INDEX_STATE_KV_KEY);
+        if (splitFlag && idxRaw) {
+          saved = idxRaw;
+          loadedFromSplitIndex = true;
+        }
+      } catch (e) { logSoft('appInit idb index read', e); }
+    }
+    if (!saved) {
+      try {
+        const legacyIdb = await window.idbGetRaw('state');
+        if (legacyIdb) {
+          saved = legacyIdb;
+          legacyRawForBackup = legacyIdb;
+          needsSplitMigration = true;
+        }
+      } catch (e) { console.error(e); }
+    }
+    if (!saved) {
+      const legacyLs = localStorage.getItem('discord_forum_tool_data_v1'); // 旧バージョンからの引き継ぎ
+      if (legacyLs) {
+        saved = legacyLs;
+        legacyRawForBackup = legacyLs;
+        needsSplitMigration = true;
+      }
+    }
+
+    let stateCorrupt = false;
+    if (saved) {
+      try {
+        appState = repairLoadedState(Object.assign(appState, JSON.parse(saved)), { isIndex: loadedFromSplitIndex });
+      } catch (e) {
+        stateCorrupt = true; logSoft('appInit parse', e);
+        try { await window.idbSetRaw('state_backup_corrupt', saved); } catch (x) { logSoft('appInit backup', x); }
+      }
+    } else {
+      // 新規起動時（サンプルシナリオ）
+      (appState.scenarios || []).forEach(sc => { if (sc) sc._detailHydrated = true; });
+    }
+    if (stateCorrupt) setTimeout(() => toast('⚠️ 保存データを読み込めませんでした。元のデータは退避してあります（設定タブの「🕰 移行前データをJSONで書き出し」から取り出せます）'), 1200);
+
+    const hydrateBootCovers = async st => {
+      if (!st || typeof st !== 'object') return;
+      const initRefs = new Set();
+      if (typeof st.botAvatarData === 'string' && st.botAvatarData.startsWith('@img:')) {
+        initRefs.add(st.botAvatarData.slice(5));
+      }
+      const topScs = Array.isArray(st.scenarios) ? st.scenarios.slice(0, 60) : [];
+      for (const sc of topScs) {
+        if (sc && typeof sc.imageUrl === 'string' && sc.imageUrl.startsWith('@img:')) {
+          initRefs.add(sc.imageUrl.slice(5));
+        }
+      }
+      if (!initRefs.size) return;
+      const refList = [...initRefs];
+      let idx = 0;
+      await Promise.all(Array.from({ length: Math.min(6, refList.length) }, async () => {
+        while (idx < refList.length) await ensureLocalUrl(refList[idx++]);
+      }));
+      if (typeof st.botAvatarData === 'string' && st.botAvatarData.startsWith('@img:')) {
+        const u = hashToUrl.get(st.botAvatarData.slice(5));
+        if (u) st.botAvatarData = u;
+      }
+      for (const sc of topScs) {
+        if (sc && typeof sc.imageUrl === 'string' && sc.imageUrl.startsWith('@img:')) {
+          const u = hashToUrl.get(sc.imageUrl.slice(5));
+          if (u) sc.imageUrl = u;
+        }
+      }
+    };
+    try {
+      await hydrateBootCovers(appState);
+      if (!loadedFromSplitIndex && (saved || '').replace(/"botAvatarData":"[^"]*"/, '').includes('data:image/')) {   // 旧形式（画像が状態に埋まっている）を移行
+        const o = JSON.parse(serializeState(appState)); await persistChain; await hydrateBootCovers(o); appState = o;
+        (appState.scenarios || []).forEach(sc => { if (sc) sc._detailHydrated = true; });
+        needsSplitMigration = true;
+      }
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+    } catch (e) { console.error(e); }
+
+    appState.formatConfig = { ...defaultFormatConfig, ...(appState.formatConfig || {}) };
+    const _prevSchema = appState.schemaVersion || 0;
+    { const el = document.getElementById('maxAttachMB'); if (el) el.value = Number(appState.maxAttachMB) > 0 ? appState.maxAttachMB : 9.5; }
+    if (_prevSchema < 3 && saved) { try { await window.idbSetRaw('state_backup_pre_v3', saved); } catch (e) { logSoft('appInit', e); } }
+    appState.schemaVersion = 3;
+    if (!Array.isArray(appState.history)) appState.history = [];
+    appState.scenarios.forEach(x => {
+      if (!x.id) x.id = uid();
+      if ('rostrite' in x) { if (x.lostRate === undefined) x.lostRate = x.rostrite; delete x.rostrite; }
+      if (x._detailHydrated !== false) {
+        x.imageCategories = sanitizeCats(x.imageCategories, DEFAULT_SCENARIO_CATS);
+      }
+    });
+
+    ensureChannelIds(); appState.scenarios.forEach(normalizePosted);
+    if (!loadedFromSplitIndex && _prevSchema < 3) { appState.scenarios.forEach(migrateScenarioBlocks); needsSplitMigration = true; }
+    if (!loadedFromSplitIndex && typeof migrateSubItemUnderlineV1 === 'function' && migrateSubItemUnderlineV1(appState)) {
+      needsSplitMigration = true;
+    }
+    if (typeof normalizeAllScenariosSystemData === 'function' && normalizeAllScenariosSystemData(appState)) {
+      if (loadedFromSplitIndex) saveState(false, { skipDetailEdited: true });
+      else needsSplitMigration = true;
+    }
+
+    // 初回2層自動分割移行の実行（Electron + IndexedDB 両対応）
+    if (needsSplitMigration && !stateCorrupt) {
+      try {
+        if (legacyRawForBackup) {
+          const existingPreBk = await window.idbGetRaw(PRE_SPLIT_BACKUP_KV_KEY);
+          if (!existingPreBk) await window.idbSetRaw(PRE_SPLIT_BACKUP_KV_KEY, legacyRawForBackup);
+        }
+        (appState.scenarios || []).forEach(sc => {
+          if (!sc || sc._detailHydrated === false) return;
+          if (typeof computeScenarioUsedAssetIds === 'function') {
+            sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+          }
+        });
+        await persistChain;
+        await replaceSplitStorageFromFullState(appState);
+        appState.splitStorageVersion = 2;
+        // 移行直後にメモリ上の詳細フィールドを解放し、軽量インデックス状態で開始する
+        if (typeof SCENARIO_DETAIL_KEYS !== 'undefined') {
+          (appState.scenarios || []).forEach(sc => {
+            if (!sc) return;
+            for (let i = 0; i < SCENARIO_DETAIL_KEYS.length; i++) {
+              delete sc[SCENARIO_DETAIL_KEYS[i]];
+            }
+            sc._detailHydrated = false;
+          });
+        }
+        console.info('[splitStorage] 2層データ構造（index_state + scenarios/）への自動分割移行が完了しました');
+      } catch (migErr) {
+        console.error('[splitStorage] 自動分割移行に失敗しました（旧データは保護されています）:', migErr);
+      }
+    }
+
+    primeScenarioSigs();   // v3: ブロックを正とする構造へ移行
+    await restoreDraft();
+    if (typeof currentScenarioId !== 'undefined' && currentScenarioId) {
+      try { await ensureScenarioHydrated(currentScenarioId); } catch (e) { logSoft('appInit.hydrateCurrent', e); }
+    }
+    if (typeof window !== 'undefined' && window.__migratedSubItemUnderlineThisBoot) {
+      window.__migratedSubItemUnderlineThisBoot = false;
+      const migrateArr = blocks => {
+        let changed = false;
+        (Array.isArray(blocks) ? blocks : []).forEach(b => {
+          if (!b || !Array.isArray(b.subItems)) return;
+          b.subItems.forEach(si => {
+            if (!si || typeof si !== 'object') return;
+            if (typeof isSubSplit === 'function' ? isSubSplit(si) : (si.type === 'split' || si.type === 'divider')) return;
+            if (typeof isSubImage === 'function' ? isSubImage(si) : (si.type === 'image')) return;
+            if (si.style !== 'underline') { si.style = 'underline'; changed = true; }
+          });
+        });
+        return changed;
+      };
+      let draftChanged = migrateArr(blockOrder);
+      if (typeof secretHOs !== 'undefined' && Array.isArray(secretHOs)) {
+        secretHOs.forEach(h => { if (h && migrateArr(h.blocks)) draftChanged = true; });
+      }
+      if (draftChanged && typeof saveDraft === 'function') saveDraft();
+    }
+    { const ls = blockOrder.find(b => b.id === 'shopUrl'), lt = blockOrder.find(b => b.id === 'trailer');   // 旧形式の下書きに残った項目を上部の入力欄へ移す
+      const su = document.getElementById('topShopUrl'), tr = document.getElementById('topTrailer');
+      if (ls && ls.val && !su.value) su.value = ls.val; if (lt && lt.val && !tr.value) tr.value = lt.val;
+      blockOrder = blockOrder.filter(b => b.id !== 'shopUrl' && b.id !== 'trailer'); }
+    blockOrder.forEach(b => { if (!b.decorStyle) b.decorStyle = 'default'; });
+    { const sb = blockOrder.find(b => b.id === 'summary_container'); if (sb && (sb.keyName === undefined || sb.keyName === null)) sb.keyName = 'シナリオ概要'; }
+    loadFormatConfigToUI(); loadSettingsToUI(); loadBotAvatarToUI(); renderChannelCheckboxes(); updateTagCheckboxes();
+    populateScenarioDBSelect(); renderDBView(); renderHistoryTable();
+    renderBlockUI(); renderPreview();
+    if (typeof wirePostCardAccordions === 'function') wirePostCardAccordions();
+    if (typeof updateChannelTagSummary === 'function') updateChannelTagSummary();
+    updateEditScenarioBanner();
+    if (typeof initPostDocViewer === 'function') initPostDocViewer();
+  }
+
+  let _usedAssetBackfillStarted = false;
+  async function backfillMissingUsedAssetIds() {
+    if (_usedAssetBackfillStarted) return 0;
+    _usedAssetBackfillStarted = true;
+    if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios) || typeof computeScenarioUsedAssetIds !== 'function') return 0;
+    const targets = appState.scenarios.filter(sc => sc && sc.id != null && !Array.isArray(sc.usedAssetIds));
+    if (!targets.length) return 0;
+    let updated = 0;
+    const CHUNK = 10;
+    for (let i = 0; i < targets.length; i += CHUNK) {
+      const slice = targets.slice(i, i + CHUNK);
+      let idbAll = null;
+      if (!(IS_ELECTRON && fs && DATA_ROOT) && slice.some(sc => sc._detailHydrated === false)) {
+        try { idbAll = await idbGetAllScenarioDetailsMap(); } catch (_) { idbAll = null; }
+      }
+      for (let j = 0; j < slice.length; j++) {
+        const sc = slice[j];
+        if (!sc || Array.isArray(sc.usedAssetIds)) continue;
+        if (sc._detailHydrated !== false) {
+          sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+          updated++;
+        } else {
+          let det = null;
+          if (IS_ELECTRON && fs && DATA_ROOT) {
+            det = await readScenarioDetailAsync(sc.id);
+          } else if (idbAll) {
+            const raw = idbAll.get(String(sc.id));
+            if (raw) { try { det = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (_) { } }
+          }
+          if (det && typeof det === 'object') {
+            const temp = Object.assign({}, sc, det, { _detailHydrated: true });
+            sc.usedAssetIds = computeScenarioUsedAssetIds(temp);
+          } else {
+            sc.usedAssetIds = [];
+          }
+          updated++;
+        }
+        if (typeof scSigs !== 'undefined' && typeof sigOf === 'function') scSigs.set(sc.id, sigOf(sc));
+      }
+      if (i + CHUNK < targets.length) {
+        await new Promise(r => setTimeout(r, 16));
+      }
+    }
+    if (updated > 0) {
+      bumpUsedAssetLookupVer();
+      saveState(true, { skipCloud: true, skipDetailEdited: true });
+      try {
+        if (window.CCF && CCF.assets && typeof CCF.assets.invalidateUsage === 'function') CCF.assets.invalidateUsage();
+      } catch (_) { }
+    }
+    return updated;
+  }
+  window.backfillMissingUsedAssetIds = backfillMissingUsedAssetIds;
+  if (typeof window !== 'undefined' && window.appReady && typeof window.appReady.then === 'function') {
+    window.appReady.then(() => {
+      setTimeout(() => { void backfillMissingUsedAssetIds(); }, 2500);
+      setTimeout(() => {
+        if (typeof window.rebuildHighResThumbsAsync === 'function') {
+          const runThumbMigration = () => { void window.rebuildHighResThumbsAsync({ silent: true }); };
+          if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(runThumbMigration, { timeout: 3000 });
+          } else {
+            runThumbMigration();
+          }
+        }
+      }, 5000);
+    });
   }
 
   // =====================================================================
@@ -1391,6 +2907,8 @@
       return !IS_ELECTRON && typeof location !== 'undefined' && location.protocol === 'file:';
     }
 
+    let lastPackPolicyChangedAt = 0;
+
     function loadLocalCloudSettings() {
       let saved = null;
       try {
@@ -1406,8 +2924,19 @@
         if (typeof saved.folderSyncEnabled === 'boolean') base.folderSyncEnabled = saved.folderSyncEnabled;
         if (typeof saved.localSyncPath === 'string') base.localSyncPath = saved.localSyncPath;
         if (typeof saved.webDirName === 'string') base.webDirName = saved.webDirName;
-        if (typeof saved.compressImagesWebp === 'boolean') base.compressImagesWebp = saved.compressImagesWebp;
+        if (saved.imageCompressMode === 'high_orig' || saved.imageCompressMode === 'compact' || saved.imageCompressMode === 'none') {
+          base.imageCompressMode = saved.imageCompressMode;
+          base.compressImagesWebp = saved.imageCompressMode !== 'none';
+        } else if (typeof saved.compressImagesWebp === 'boolean') {
+          base.compressImagesWebp = saved.compressImagesWebp;
+          base.imageCompressMode = saved.compressImagesWebp ? 'high_orig' : 'none';
+        }
         if (saved.uploadScope === 'all' || saved.uploadScope === 'edited_only') base.uploadScope = saved.uploadScope;
+        if (typeof saved.excludeRawDistributionZip === 'boolean') base.excludeRawDistributionZip = saved.excludeRawDistributionZip;
+        if (typeof saved.excludePdfFromCloudPack === 'boolean') base.excludePdfFromCloudPack = saved.excludePdfFromCloudPack;
+        if (typeof saved.excludeAudioFromCloudPack === 'boolean') base.excludeAudioFromCloudPack = saved.excludeAudioFromCloudPack;
+        if (saved.excludeLargePdfOverMB === 0 || saved.excludeLargePdfOverMB === false) base.excludeLargePdfOverMB = 0;
+        else if (Number.isFinite(Number(saved.excludeLargePdfOverMB)) && Number(saved.excludeLargePdfOverMB) > 0) base.excludeLargePdfOverMB = Math.min(500, Math.round(Number(saved.excludeLargePdfOverMB)));
         if (saved.webAssetSyncMode === 'auto_all' || saved.webAssetSyncMode === 'edited_only' || saved.webAssetSyncMode === 'manual') base.webAssetSyncMode = saved.webAssetSyncMode;
         if (typeof saved.gdriveBridgeToken === 'string' && saved.gdriveBridgeToken) {
           base.gdriveBridgeToken = saved.gdriveBridgeToken;
@@ -1427,9 +2956,28 @@
       return appState.cloudSettings;
     }
     function updateSettings(patch, opts) {
+      const cur = getSettings();
+      const mergedPatch = Object.assign({}, patch || {});
+      if ('imageCompressMode' in mergedPatch) {
+        const m = mergedPatch.imageCompressMode;
+        mergedPatch.imageCompressMode = (m === 'compact' || m === 'none') ? m : 'high_orig';
+        mergedPatch.compressImagesWebp = mergedPatch.imageCompressMode !== 'none';
+      } else if ('compressImagesWebp' in mergedPatch) {
+        mergedPatch.imageCompressMode = mergedPatch.compressImagesWebp ? (cur.imageCompressMode === 'compact' ? 'compact' : 'high_orig') : 'none';
+      }
       const next = (typeof sanitizeCloudSettings === 'function')
-        ? sanitizeCloudSettings(Object.assign({}, getSettings(), patch || {}))
-        : Object.assign({}, getSettings(), patch || {});
+        ? sanitizeCloudSettings(Object.assign({}, cur, mergedPatch))
+        : Object.assign({}, cur, mergedPatch);
+      if (
+        cur.imageCompressMode !== next.imageCompressMode ||
+        cur.compressImagesWebp !== next.compressImagesWebp ||
+        cur.excludeRawDistributionZip !== next.excludeRawDistributionZip ||
+        !!cur.excludePdfFromCloudPack !== !!next.excludePdfFromCloudPack ||
+        !!cur.excludeAudioFromCloudPack !== !!next.excludeAudioFromCloudPack ||
+        Number(cur.excludeLargePdfOverMB) !== Number(next.excludeLargePdfOverMB)
+      ) {
+        lastPackPolicyChangedAt = Date.now();
+      }
       if (typeof appState !== 'undefined' && appState) appState.cloudSettings = next;
       saveLocalCloudSettings(next);
       if (typeof saveState === 'function') saveState(true, opts && opts.localOnly ? { skipCloud: true } : undefined);
@@ -1844,6 +3392,47 @@
       });
     }
 
+    async function deleteDriveFile(fileId, opts) {
+      const o = opts || {};
+      const fallbackToTrash = o.fallbackToTrash !== false;
+      if (!fileId) return { deleted: false, permanent: false, trashed: false };
+      if (!gdriveToken) throw new DriveAuthError('Googleドライブのアクセストークンがありません');
+      const headers = new Headers();
+      headers.set('Authorization', 'Bearer ' + gdriveToken);
+      const res = await fetchRetry(`${DRIVE_API}/${encodeURIComponent(fileId)}`, {
+        method: 'DELETE',
+        headers
+      }, 1, 30000);
+      if (res.status === 401) {
+        gdriveToken = '';
+        gdriveNeedsReauth = true;
+        updateHeaderBadges();
+        renderSettingsUI();
+        throw new DriveAuthError('Googleドライブの認証エラー (401)。再認証が必要です。');
+      }
+      if (res.status === 404) {
+        return { deleted: true, permanent: true, trashed: false, alreadyGone: true };
+      }
+      if (res.status === 403) {
+        if (fallbackToTrash) {
+          await trashDriveFile(fileId);
+          return { deleted: true, permanent: false, trashed: true };
+        }
+        const txt = await res.text().catch(() => '');
+        const err = new Error(`Google Drive 完全削除権限エラー (403): ${txt.slice(0, 200)}`);
+        err.status = 403;
+        throw err;
+      }
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        const err = new Error(`Google Drive DELETE エラー (${res.status}): ${txt.slice(0, 200)}`);
+        err.status = res.status;
+        throw err;
+      }
+      gdriveNeedsReauth = false;
+      return { deleted: true, permanent: true, trashed: false };
+    }
+
     async function renameDriveFile(fileId, newName, appProps) {
       const body = { name: newName, ...(appProps ? { appProperties: appProps } : {}) };
       const res = await driveFetch(`${DRIVE_API}/${encodeURIComponent(fileId)}?fields=id,name,size,modifiedTime,appProperties`, {
@@ -1941,21 +3530,239 @@
       return /\.(webp|png|jpe?g|gif|mp3|ogg|m4a|aac|flac|mp4|webm|zip|7z|rar)$/i.test(n) ||
         /^(?:image\/(?:webp|png|jpeg|gif)|audio\/(?:mpeg|mp3|ogg|mp4|aac|flac)|video\/|application\/zip)/i.test(m);
     }
-    async function zipBytesFromEntries(entries) {
-      if (window.WebBridge && typeof window.WebBridge.buildZipBytes === 'function') {
-        return await window.WebBridge.buildZipBytes(entries);
+    async function yieldSyncMain(opts) {
+      const sched = window.TakuBgScheduler;
+      if (sched && typeof sched.yieldToMain === 'function') {
+        await sched.yieldToMain(opts);
+        return;
       }
-      if (!window.WebBridge || typeof window.WebBridge.buildZipBlob !== 'function') {
-        throw new Error('ZIPビルダー (WebBridge.buildZipBlob) が利用できません');
-      }
-      const blob = await window.WebBridge.buildZipBlob(entries);
-      return new Uint8Array(await blob.arrayBuffer());
+      await new Promise(resolve => setTimeout(resolve, 0));
     }
-    async function readZipEntries(u8) {
+
+    function getElectronIpc() {
+      if (!IS_ELECTRON || typeof require !== 'function') return null;
+      try {
+        const el = require('electron');
+        return (el && el.ipcRenderer && typeof el.ipcRenderer.invoke === 'function') ? el.ipcRenderer : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    // GZIP 圧縮・展開のネイティブオフロード（Electron: mainプロセス zlib.gzip/gunzip IPC、Web: CompressionStream/DecompressionStream）
+    (function upgradeCloudCodecGzip() {
+      if (typeof window === 'undefined' || !window.CloudCodec) return;
+      const cc = window.CloudCodec;
+      const origCompress = cc.gzipCompress;
+      const origDecompress = cc.gzipDecompress;
+
+      cc.gzipCompress = async function gzipCompressOffload(input) {
+        const te = new TextEncoder();
+        const u8 = typeof input === 'string'
+          ? te.encode(input)
+          : (input instanceof Uint8Array ? input : new Uint8Array(input || []));
+        const ipc = getElectronIpc();
+        if (ipc) {
+          try {
+            const res = await ipc.invoke('taku:gzip-compress', u8);
+            if (res) {
+              const r = res instanceof Uint8Array ? res : new Uint8Array(res.buffer || res, res.byteOffset || 0, res.byteLength || res.length || 0);
+              return r;
+            }
+          } catch (_) {}
+        }
+        if (typeof CompressionStream === 'function') {
+          try {
+            const cs = new CompressionStream('gzip');
+            const w = cs.writable.getWriter();
+            const writeP = w.write(u8).then(() => w.close());
+            const readP = new Response(cs.readable).arrayBuffer();
+            const [, buf] = await Promise.all([writeP, readP]);
+            return new Uint8Array(buf);
+          } catch (_) {}
+        }
+        return typeof origCompress === 'function' ? origCompress(u8) : u8;
+      };
+
+      cc.gzipDecompress = async function gzipDecompressOffload(input) {
+        const u8 = input instanceof Uint8Array ? input : new Uint8Array(input || []);
+        if (u8.length < 2 || u8[0] !== 0x1f || u8[1] !== 0x8b) return u8;
+        const ipc = getElectronIpc();
+        if (ipc) {
+          try {
+            const res = await ipc.invoke('taku:gzip-decompress', u8);
+            if (res) {
+              return res instanceof Uint8Array ? res : new Uint8Array(res.buffer || res, res.byteOffset || 0, res.byteLength || res.length || 0);
+            }
+          } catch (_) {}
+        }
+        if (typeof DecompressionStream === 'function') {
+          try {
+            const ds = new DecompressionStream('gzip');
+            const w = ds.writable.getWriter();
+            const writeP = w.write(u8).then(() => w.close());
+            const readP = new Response(ds.readable).arrayBuffer();
+            const [, buf] = await Promise.all([writeP, readP]);
+            return new Uint8Array(buf);
+          } catch (_) {}
+        }
+        return typeof origDecompress === 'function' ? origDecompress(u8) : u8;
+      };
+
+      cc.gzipDecompressText = async function gzipDecompressTextOffload(input) {
+        const u8 = await cc.gzipDecompress(input);
+        return new TextDecoder('utf-8').decode(u8);
+      };
+    })();
+
+    const SYNC_CRC_TABLE = (() => {
+      const t = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        t[n] = c >>> 0;
+      }
+      return t;
+    })();
+
+    async function crc32ChunkedAsync(u8, yieldOpts) {
+      let c = 0xFFFFFFFF;
+      const CHUNK = 1024 * 1024;
+      for (let off = 0; off < u8.length; off += CHUNK) {
+        const end = Math.min(u8.length, off + CHUNK);
+        for (let i = off; i < end; i++) {
+          c = SYNC_CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+        }
+        if (end < u8.length) await yieldSyncMain(yieldOpts);
+      }
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    async function buildZipBytesChunkedWeb(entries, opts) {
+      const o = opts || {};
+      const yieldOpts = { respectBusy: o.priority !== 'high', maxWaitMs: 350 };
+      const list = Array.isArray(entries) ? entries : [];
+      const te = new TextEncoder();
+      const d = new Date();
+      const dosTime = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xFFFF;
+      const dosDate = (((Math.max(1980, d.getFullYear()) - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xFFFF;
+      const parts = [], central = [], seen = new Set();
+      let offset = 0;
+
+      for (let idx = 0; idx < list.length; idx++) {
+        const e = list[idx];
+        const name = String(e.name == null ? '' : e.name).replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!name || name.split('/').some(p => p === '..')) throw new Error('ZIPに入れられないファイル名です: ' + e.name);
+        const lk = name.toLowerCase();
+        if (seen.has(lk)) throw new Error('ZIP内のファイル名が重複しています: ' + name);
+        seen.add(lk);
+
+        const raw = e.data instanceof Uint8Array
+          ? e.data
+          : (typeof e.data === 'string' ? te.encode(e.data) : new Uint8Array(e.data || []));
+        const rawLen = raw.length;
+        const crc = await crc32ChunkedAsync(raw, yieldOpts);
+        let body = raw, method = 0;
+        if (!e.store && rawLen >= 64 && typeof CompressionStream === 'function') {
+          try {
+            const cs = new CompressionStream('deflate-raw');
+            const w = cs.writable.getWriter();
+            const wp = w.write(raw).then(() => w.close());
+            const rp = new Response(cs.readable).arrayBuffer();
+            const [, zBuf] = await Promise.all([wp, rp]);
+            const z = new Uint8Array(zBuf);
+            if (z.length < rawLen) { body = z; method = 8; }
+          } catch (_) {}
+        }
+
+        const nameBuf = te.encode(name);
+        const h = new Uint8Array(30), dv = new DataView(h.buffer);
+        dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x0800, true); dv.setUint16(8, method, true);
+        dv.setUint16(10, dosTime, true); dv.setUint16(12, dosDate, true); dv.setUint32(14, crc, true);
+        dv.setUint32(18, body.length, true); dv.setUint32(22, rawLen, true); dv.setUint16(26, nameBuf.length, true); dv.setUint16(28, 0, true);
+        parts.push(h, nameBuf);
+        if (body.length) parts.push(body);
+        e.data = null;
+        central.push({ nameBuf, method, crc, csize: body.length, usize: rawLen, offset });
+        offset += 30 + nameBuf.length + body.length;
+        await yieldSyncMain(yieldOpts);
+      }
+
+      const cdStart = offset;
+      let cdSize = 0;
+      for (const c of central) {
+        const h = new Uint8Array(46), dv = new DataView(h.buffer);
+        dv.setUint32(0, 0x02014b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 20, true); dv.setUint16(8, 0x0800, true); dv.setUint16(10, c.method, true);
+        dv.setUint16(12, dosTime, true); dv.setUint16(14, dosDate, true); dv.setUint32(16, c.crc, true);
+        dv.setUint32(20, c.csize, true); dv.setUint32(24, c.usize, true); dv.setUint16(28, c.nameBuf.length, true); dv.setUint32(42, c.offset, true);
+        parts.push(h, c.nameBuf);
+        cdSize += 46 + c.nameBuf.length;
+      }
+      const end = new Uint8Array(22), edv = new DataView(end.buffer);
+      edv.setUint32(0, 0x06054b50, true); edv.setUint16(8, central.length, true); edv.setUint16(10, central.length, true);
+      edv.setUint32(12, cdSize, true); edv.setUint32(16, cdStart, true);
+      parts.push(end);
+      const totalSize = cdStart + cdSize + 22;
+
+      const out = new Uint8Array(totalSize);
+      let pos = 0;
+      for (let i = 0; i < parts.length; i++) {
+        out.set(parts[i], pos);
+        pos += parts[i].byteLength;
+        parts[i] = null;
+        if ((i & 31) === 31) await yieldSyncMain(yieldOpts);
+      }
+      parts.length = 0;
+      return out;
+    }
+
+    async function zipBytesFromEntries(entries, opts) {
+      const o = opts || {};
+      const ipc = getElectronIpc();
+      if (ipc) {
+        try {
+          const res = await ipc.invoke('taku:pack-zip-async', { entries });
+          if (res && res.ok && res.buffer) {
+            const b = res.buffer;
+            return b instanceof Uint8Array ? b : new Uint8Array(b.buffer || b, b.byteOffset || 0, b.byteLength || b.length || 0);
+          }
+        } catch (_) {}
+      }
+      return await buildZipBytesChunkedWeb(entries, o);
+    }
+
+    async function readZipEntries(u8, opts) {
+      const o = opts || {};
+      const ipc = getElectronIpc();
+      if (ipc && (u8 instanceof Uint8Array || u8 instanceof ArrayBuffer || ArrayBuffer.isView(u8))) {
+        try {
+          const src = u8 instanceof Uint8Array ? u8 : new Uint8Array(u8.buffer || u8, u8.byteOffset || 0, u8.byteLength || u8.length || 0);
+          const res = await ipc.invoke('taku:unpack-zip-async', { zipBytes: src });
+          if (res && res.ok && Array.isArray(res.entries)) {
+            return {
+              entries: res.entries,
+              readEntry: async (entry) => {
+                if (!entry || entry.dir || !entry.data) return new Uint8Array(0);
+                const d = entry.data;
+                return d instanceof Uint8Array ? d : new Uint8Array(d.buffer || d, d.byteOffset || 0, d.byteLength || d.length || 0);
+              }
+            };
+          }
+        } catch (_) {}
+      }
       if (!window.WebBridge || typeof window.WebBridge.readZip !== 'function') {
         throw new Error('ZIPリーダー (WebBridge.readZip) が利用できません');
       }
-      return await window.WebBridge.readZip(u8);
+      const zr = await window.WebBridge.readZip(u8);
+      const origReadEntry = zr && zr.readEntry;
+      return {
+        entries: zr.entries || [],
+        readEntry: async (entry) => {
+          const out = await origReadEntry(entry);
+          await yieldSyncMain({ respectBusy: o.priority !== 'high', maxWaitMs: 300 });
+          return out;
+        }
+      };
     }
 
     async function writeFolderSyncFile(target, relParts, bytes) {
@@ -2186,17 +3993,69 @@
       return null;
     }
 
-    async function resolveSourceBytes(item, compressWebp) {
+    function getImageCompressMode(cs) {
+      const c = cs || getSettings();
+      if (c && (c.imageCompressMode === 'high_orig' || c.imageCompressMode === 'compact' || c.imageCompressMode === 'none')) {
+        return c.imageCompressMode;
+      }
+      return (c && c.compressImagesWebp === false) ? 'none' : 'high_orig';
+    }
+    function getImageCompressProfile(modeOrBool) {
+      let mode = modeOrBool;
+      if (typeof mode === 'boolean') mode = mode ? 'high_orig' : 'none';
+      if (mode === 'compact') {
+        return {
+          mode: 'compact',
+          enabled: true,
+          maxDim: 1600,
+          quality: 0.82,
+          sig: 'w2_1600_82',
+          label: '超省容量（長辺1600px上限・WebP品質82%・透過維持）'
+        };
+      }
+      if (mode === 'none') {
+        return {
+          mode: 'none',
+          enabled: false,
+          maxDim: 0,
+          quality: 1,
+          sig: 'raw0',
+          label: '無劣化オリジナル（変換なし）'
+        };
+      }
+      return {
+        mode: 'high_orig',
+        enabled: true,
+        maxDim: 0,
+        quality: 0.92,
+        sig: 'w3_orig_92',
+        label: '画質そのまま軽量化（原寸維持・WebP品質92%・透過維持）'
+      };
+    }
+    function getPackPolicySig(cs) {
+      const c = cs || getSettings();
+      const imgMode = getImageCompressMode(c);
+      const exZip = c.excludeRawDistributionZip === false ? 0 : 1;
+      const exPdf = c.excludePdfFromCloudPack ? 1 : 0;
+      const exAud = c.excludeAudioFromCloudPack ? 1 : 0;
+      const limMb = Number(c.excludeLargePdfOverMB) > 0 ? Math.round(Number(c.excludeLargePdfOverMB)) : 0;
+      return `im:${imgMode}|ez:${exZip}|ep:${exPdf}|ea:${exAud}|lm:${limMb}`;
+    }
+
+    async function resolveSourceBytes(item, compressModeOrBool, opts) {
+      const codecPriority = (opts && opts.priority) || 'normal';
+      const imgProf = getImageCompressProfile(compressModeOrBool);
       let rawBytes = null;
       let mime = item.mime || (window.WebBridge ? WebBridge.mimeFromName(item.name) : 'application/octet-stream');
       const origMime = mime;
-      const shouldCompressWebp = !!(compressWebp && window.CloudCodec && /^image\//i.test(mime) && !/webp|svg|gif/i.test(mime));
+      const canCompressImage = m => !!(imgProf.enabled && window.CloudCodec && /^image\//i.test(String(m || '')) && !/svg|gif/i.test(String(m || '')));
+      const webpOpts = { maxDim: imgProf.maxDim, quality: imgProf.quality, priority: codecPriority };
       if (item.sourceType === 'idbImg') {
         const blob = window.idbImageBlob ? await window.idbImageBlob(item.sourceRef) : null;
         if (blob) {
           mime = blob.type || mime || 'image/png';
-          if (compressWebp && window.CloudCodec && !/webp|svg|gif/i.test(mime)) {
-            const c = await window.CloudCodec.compressImageToWebp(blob, mime, { quality: 0.9 });
+          if (canCompressImage(mime)) {
+            const c = await window.CloudCodec.compressImageToWebp(blob, mime, webpOpts);
             rawBytes = c.bytes; mime = c.mime;
           } else {
             rawBytes = new Uint8Array(await blob.arrayBuffer());
@@ -2205,23 +4064,26 @@
           rawBytes = await readLocalCloudCacheBytes(item.sha256);
         }
       } else if (item.sourceType === 'thumbWebp') {
-        let tb = window.idbThumbBlob ? await window.idbThumbBlob(item.sourceRef) : null;
-        if (!tb && item.fallbackUrl && item.fallbackUrl.startsWith('data:image/')) {
-          tb = dataURLtoBlob(item.fallbackUrl);
+        let srcBlob = window.idbImageBlob ? await window.idbImageBlob(item.sourceRef) : null;
+        if (!srcBlob) {
+          srcBlob = window.idbThumbBlob ? await window.idbThumbBlob(item.sourceRef) : null;
         }
-        if (!tb) return null;
+        if (!srcBlob && item.fallbackUrl && item.fallbackUrl.startsWith('data:image/')) {
+          srcBlob = dataURLtoBlob(item.fallbackUrl);
+        }
+        if (!srcBlob) return null;
         if (window.CloudCodec) {
-          const c = await window.CloudCodec.makeCardThumbWebp(tb, tb.type || 'image/png');
+          const c = await window.CloudCodec.makeCardThumbWebp(srcBlob, srcBlob.type || 'image/png', { priority: codecPriority });
           rawBytes = c.bytes; mime = 'image/webp';
         } else {
-          rawBytes = new Uint8Array(await tb.arrayBuffer());
+          rawBytes = new Uint8Array(await srcBlob.arrayBuffer());
         }
       } else if (item.sourceType === 'thumbAsset') {
         if (!window.WebBridge) return null;
         const rec = await WebBridge.getAssetRecord(item.sourceRef);
         if (!rec || !rec.blob) return null;
         if (window.CloudCodec) {
-          const c = await window.CloudCodec.makeCardThumbWebp(rec.blob, rec.mime || 'image/png');
+          const c = await window.CloudCodec.makeCardThumbWebp(rec.blob, rec.mime || 'image/png', { priority: codecPriority });
           rawBytes = c.bytes; mime = 'image/webp';
         } else {
           rawBytes = new Uint8Array(await rec.blob.arrayBuffer());
@@ -2232,7 +4094,7 @@
         const srcU8 = await window.readCloudFileAsync(item.sourceRef);
         if (!srcU8) return null;
         if (window.CloudCodec) {
-          const c = await window.CloudCodec.makeCardThumbWebp(srcU8, mime || 'image/png');
+          const c = await window.CloudCodec.makeCardThumbWebp(srcU8, mime || 'image/png', { priority: codecPriority });
           rawBytes = c.bytes; mime = 'image/webp';
         } else {
           rawBytes = srcU8;
@@ -2241,7 +4103,7 @@
         const srcU8 = await readLocalCloudCacheBytes(item.sourceRef);
         if (!srcU8) return null;
         if (window.CloudCodec) {
-          const c = await window.CloudCodec.makeCardThumbWebp(srcU8, mime || 'image/png');
+          const c = await window.CloudCodec.makeCardThumbWebp(srcU8, mime || 'image/png', { priority: codecPriority });
           rawBytes = c.bytes; mime = 'image/webp';
         } else {
           rawBytes = srcU8;
@@ -2251,8 +4113,8 @@
         const rec = await WebBridge.getAssetRecord(item.sourceRef);
         if (rec && rec.blob) {
           mime = rec.mime || mime;
-          if (compressWebp && /^image\//i.test(mime) && !/webp|svg|gif/i.test(mime) && window.CloudCodec) {
-            const c = await window.CloudCodec.compressImageToWebp(rec.blob, mime, { quality: 0.9 });
+          if (canCompressImage(mime)) {
+            const c = await window.CloudCodec.compressImageToWebp(rec.blob, mime, webpOpts);
             rawBytes = c.bytes; mime = c.mime;
           } else {
             rawBytes = new Uint8Array(await rec.blob.arrayBuffer());
@@ -2263,15 +4125,15 @@
       } else if (item.sourceType === 'fsPath') {
         if (!IS_ELECTRON || !fs) return null;
         rawBytes = await window.readCloudFileAsync(item.sourceRef);
-        if (shouldCompressWebp) {
-          const c = await window.CloudCodec.compressImageToWebp(rawBytes, mime, { quality: 0.9 });
+        if (canCompressImage(mime)) {
+          const c = await window.CloudCodec.compressImageToWebp(rawBytes, mime, webpOpts);
           rawBytes = c.bytes; mime = c.mime;
         }
       } else if (item.sourceType === 'dataUrl') {
         const blob = dataURLtoBlob(item.sourceRef);
         mime = blob.type || mime;
-        if (compressWebp && /^image\//i.test(mime) && !/webp|svg|gif/i.test(mime) && window.CloudCodec) {
-          const c = await window.CloudCodec.compressImageToWebp(blob, mime, { quality: 0.9 });
+        if (canCompressImage(mime)) {
+          const c = await window.CloudCodec.compressImageToWebp(blob, mime, webpOpts);
           rawBytes = c.bytes; mime = c.mime;
         } else {
           rawBytes = new Uint8Array(await blob.arrayBuffer());
@@ -2311,24 +4173,32 @@
       return !!(shaHint && localCloudAssetSet.has(String(shaHint).toLowerCase()));
     }
 
-    async function computeAssetFingerprint(item, compressWebp) {
+    async function computeAssetFingerprint(item, compressModeOrBool, csOpt) {
       await ensureShaCache();
       let statSig = '';
+      const isImgCandidate = !!(
+        item.sourceType === 'idbImg' ||
+        (item.mime && /^image\//i.test(item.mime)) ||
+        /\.(png|jpe?g|webp|bmp)$/i.test(String(item.name || item.sourceRef || ''))
+      );
+      const imgProf = getImageCompressProfile(compressModeOrBool);
+      const wTag = isImgCandidate ? imgProf.sig : '0';
+      const pTag = item.isThumb ? '' : ('|p:' + getPackPolicySig(csOpt || getSettings()));
       if ((item.sourceType === 'fsPath' || item.sourceType === 'thumbFsPath') && IS_ELECTRON && fs) {
         try {
           const st = await fs.promises.stat(item.sourceRef);
-          statSig = `${item.sourceType === 'thumbFsPath' ? 'tfs|' : ''}${item.sourceRef}|${st.size}|${Math.floor(st.mtimeMs)}|w:${compressWebp ? 1 : 0}`;
+          statSig = `${item.sourceType === 'thumbFsPath' ? 'tfs|' : ''}${item.sourceRef}|${st.size}|${Math.floor(st.mtimeMs)}|w:${wTag}${pTag}${item.sourceType === 'thumbFsPath' ? '|tv:2' : ''}`;
         } catch (_) { return null; }
       } else if (item.sourceType === 'idbImg') {
-        statSig = `idbImg|${item.sourceRef}|w:${compressWebp ? 1 : 0}`;
+        statSig = `idbImg|${item.sourceRef}|w:${wTag}${pTag}`;
       } else if (item.sourceType === 'thumbWebp') {
-        statSig = `thumb|${item.sourceRef}`;
+        statSig = `thumb|${item.sourceRef}|tv:2`;
       } else if (item.sourceType === 'thumbCloudSha') {
-        statSig = `thumbCloud|${item.sourceRef}`;
+        statSig = `thumbCloud|${item.sourceRef}|tv:2`;
       } else if ((item.sourceType === 'idbAsset' || item.sourceType === 'thumbAsset') && window.WebBridge) {
         const rec = await WebBridge.getAssetRecord(item.sourceRef).catch(() => null);
         if (!rec) return null;
-        statSig = `${item.sourceType === 'thumbAsset' ? 'ta|' : 'idbAsset|'}|${rec.id}|${rec.size}|${rec.mtime}|w:${compressWebp ? 1 : 0}`;
+        statSig = `${item.sourceType === 'thumbAsset' ? 'ta|' : 'idbAsset|'}|${rec.id}|${rec.size}|${rec.mtime}|w:${wTag}${pTag}${item.sourceType === 'thumbAsset' ? '|tv:2' : ''}`;
       }
       if (statSig && shaCache.has(statSig)) {
         const cached = shaCache.get(statSig);
@@ -2337,7 +4207,7 @@
       }
       let res = null;
       try {
-        res = await resolveSourceBytes(item, compressWebp);
+        res = await resolveSourceBytes(item, imgProf.mode);
       } catch (e) {
         console.warn('[CloudSync] computeAssetFingerprint skip:', item.name, e);
         return null;
@@ -2349,7 +4219,53 @@
       return { ...entry, bytes: res.bytes, cacheKey: statSig };
     }
 
+    function invalidateThumbFingerprintCache() {
+      if (shaCache instanceof Map) {
+        for (const k of [...shaCache.keys()]) {
+          if (k.startsWith('thumb|') || k.startsWith('thumbCloud|') || k.startsWith('tfs|') || k.startsWith('ta|')) {
+            shaCache.delete(k);
+          }
+        }
+      }
+      localThumbsInputHash = '';
+      try { localStorage.removeItem(LOCAL_THUMBS_HASH_KEY); } catch (_) {}
+    }
+
     // ---- スマート同期・アップロード範囲判定 ----
+    function _hasNonEmptyRoomValue(v) {
+      if (!v) return false;
+      if (typeof v === 'string') return v.trim().length > 0;
+      if (Array.isArray(v)) return v.length > 0;
+      if (typeof v === 'object') {
+        return !!(
+          (typeof v.path === 'string' && v.path.trim()) ||
+          (typeof v.url === 'string' && v.url.trim()) ||
+          (typeof v.dataUrl === 'string' && v.dataUrl.trim()) ||
+          (typeof v.ref === 'string' && v.ref.trim()) ||
+          (typeof v.src === 'string' && v.src.trim()) ||
+          (typeof v.cloudSha === 'string' && v.cloudSha.trim()) ||
+          (typeof v.name === 'string' && v.name.trim())
+        );
+      }
+      return false;
+    }
+    function isSceneSubstantive(s) {
+      if (!s || typeof s !== 'object') return false;
+      if (_hasNonEmptyRoomValue(s.bg) || _hasNonEmptyRoomValue(s.background) || _hasNonEmptyRoomValue(s.bgPath) || _hasNonEmptyRoomValue(s.bgUrl) || _hasNonEmptyRoomValue(s.bgRef)) return true;
+      if (_hasNonEmptyRoomValue(s.fg) || _hasNonEmptyRoomValue(s.foreground) || _hasNonEmptyRoomValue(s.fgPath) || _hasNonEmptyRoomValue(s.fgUrl) || _hasNonEmptyRoomValue(s.fgRef)) return true;
+      if (_hasNonEmptyRoomValue(s.bgm) || _hasNonEmptyRoomValue(s.bgms) || _hasNonEmptyRoomValue(s.bgmPath) || _hasNonEmptyRoomValue(s.bgmUrl) || _hasNonEmptyRoomValue(s.bgmName)) return true;
+      if ((Array.isArray(s.screens) && s.screens.length > 0) || (Array.isArray(s.markers) && s.markers.length > 0) || (Array.isArray(s.panels) && s.panels.length > 0)) return true;
+      if (
+        (typeof s.text === 'string' && s.text.trim().length > 0) ||
+        (typeof s.body === 'string' && s.body.trim().length > 0) ||
+        (typeof s.script === 'string' && s.script.trim().length > 0) ||
+        (typeof s.memo === 'string' && s.memo.trim().length > 0) ||
+        (typeof s.notes === 'string' && s.notes.trim().length > 0) ||
+        (typeof s.content === 'string' && s.content.trim().length > 0) ||
+        (Array.isArray(s.blocks) && s.blocks.some(b => b && (typeof b === 'string' ? b.trim().length > 0 : String(b.text || b.val || b.body || b.content || '').trim().length > 0)))
+      ) return true;
+      return false;
+    }
     function hasPreparedCcfoliaRoom(sc) {
       if (!sc || !Array.isArray(sc.ccfRooms) || !sc.ccfRooms.length) return false;
       if (sc.ccfRooms.length > 1) return true;
@@ -2358,11 +4274,18 @@
         if (!p || typeof p !== 'object') return false;
         const hasBoardPieces = !!(p.board && Array.isArray(p.board.pieces) && p.board.pieces.length > 0);
         const gd = p.globalDecor;
-        const hasDecor = !!(gd && (gd.bg || gd.fg || (Array.isArray(gd.screens) && gd.screens.length > 0) || (Array.isArray(gd.markers) && gd.markers.length > 0)));
+        const hasDecor = !!(gd && (
+          _hasNonEmptyRoomValue(gd.bg) ||
+          _hasNonEmptyRoomValue(gd.fg) ||
+          (Array.isArray(gd.screens) && gd.screens.length > 0) ||
+          (Array.isArray(gd.markers) && gd.markers.length > 0)
+        ));
+        const scenes = Array.isArray(p.scenes) ? p.scenes : [];
+        const hasSubstantiveScenes = scenes.length >= 2 || scenes.some(isSceneSubstantive);
         return !!(
           (Array.isArray(p.stocks) && p.stocks.length > 0) ||
           (Array.isArray(p.npcs) && p.npcs.length > 0) ||
-          (Array.isArray(p.scenes) && p.scenes.length > 0) ||
+          hasSubstantiveScenes ||
           (Array.isArray(p.cutins) && p.cutins.length > 0) ||
           (Array.isArray(p.bookmarks) && p.bookmarks.length > 0) ||
           hasBoardPieces ||
@@ -2370,21 +4293,130 @@
         );
       });
     }
+    const preparedRoomCache = new Map(); // scId -> { updatedAt, prepared }
+    let eligibleCountRefreshInFlight = null;
+    function getPreparedRoomFlagCached(sc) {
+      if (!sc || sc.id == null) return false;
+      const sid = String(sc.id);
+      const upd = Number(sc.updatedAt || 0);
+      if (sc._detailHydrated !== false) {
+        const prepared = hasPreparedCcfoliaRoom(sc);
+        preparedRoomCache.set(sid, { updatedAt: upd, prepared });
+        return prepared;
+      }
+      const hit = preparedRoomCache.get(sid);
+      if (hit && hit.updatedAt === upd) return hit.prepared;
+      return null;
+    }
+    function computeEligibleScenarioSummarySync(cs) {
+      const c = cs || getSettings();
+      const scenarios = (typeof appState !== 'undefined' && Array.isArray(appState.scenarios))
+        ? appState.scenarios.filter(s => s && s.id && String(s.id) !== '_default')
+        : [];
+      const total = scenarios.length;
+      if (c.uploadScope === 'all') {
+        return { eligible: total, total, pending: 0 };
+      }
+      let eligible = 0;
+      let pending = 0;
+      for (let i = 0; i < scenarios.length; i++) {
+        const sc = scenarios[i];
+        if (sc.cloudKeepAssets || sc.pinnedOffline || isScenarioPinned(sc.id)) {
+          eligible++;
+          continue;
+        }
+        const prep = getPreparedRoomFlagCached(sc);
+        if (prep === true) eligible++;
+        else if (prep === null) pending++;
+      }
+      return { eligible, total, pending };
+    }
+    async function refreshEligibleScenarioCountAsync() {
+      const cs = getSettings();
+      const snap = computeEligibleScenarioSummarySync(cs);
+      const updateDom = s => {
+        const el = document.getElementById('cloudEligibleScopeCount');
+        if (el) el.textContent = `${s.eligible} / ${s.total} 件`;
+      };
+      if (!snap.pending) {
+        updateDom(snap);
+        return snap;
+      }
+      if (eligibleCountRefreshInFlight) return await eligibleCountRefreshInFlight;
+      const run = (async () => {
+        const scenarios = (typeof appState !== 'undefined' && Array.isArray(appState.scenarios))
+          ? appState.scenarios.filter(s => s && s.id && String(s.id) !== '_default')
+          : [];
+        const need = scenarios.filter(sc => {
+          if (sc.cloudKeepAssets || sc.pinnedOffline || isScenarioPinned(sc.id)) return false;
+          return getPreparedRoomFlagCached(sc) === null;
+        });
+        if (need.length) {
+          const CONC = 16;
+          let idx = 0;
+          await Promise.all(Array.from({ length: Math.min(CONC, need.length) }, async () => {
+            while (idx < need.length) {
+              const sc = need[idx++];
+              const sid = String(sc.id);
+              const det = await readScenarioDetailAsync(sid).catch(() => null);
+              const prepared = det ? hasPreparedCcfoliaRoom(Object.assign({}, sc, det)) : false;
+              preparedRoomCache.set(sid, { updatedAt: Number(sc.updatedAt || 0), prepared });
+            }
+          }));
+        }
+        const finalSnap = computeEligibleScenarioSummarySync(getSettings());
+        updateDom(finalSnap);
+        return finalSnap;
+      })();
+      eligibleCountRefreshInFlight = run;
+      try { return await run; } finally { if (eligibleCountRefreshInFlight === run) eligibleCountRefreshInFlight = null; }
+    }
     function isScenarioAssetsEligible(sc, cs) {
       if (!sc || typeof sc !== 'object') return false;
-      if (cs.uploadScope === 'all') return true;
+      if (cs && cs.uploadScope === 'all') return true;
       return !!(
         sc.cloudKeepAssets ||
         sc.pinnedOffline ||
         isScenarioPinned(sc.id) ||
-        sc.detailEdited ||
-        hasPreparedCcfoliaRoom(sc) ||
-        (Array.isArray(sc.secretHOs) && sc.secretHOs.length > 0)
+        hasPreparedCcfoliaRoom(sc)
       );
     }
+    function isDistributionZipExcluded(item, cs) {
+      if (!item || item.isThumb) return false;
+      if (cs && cs.excludeRawDistributionZip === false) return false;
+      const nm = String(item.name || item.sourceRef || item.rel || '');
+      return item.kind === 'zip' || /\.zip$/i.test(nm);
+    }
+    function isPdfItem(item) {
+      if (!item || item.isThumb) return false;
+      const nm = String(item.name || item.sourceRef || item.rel || '');
+      const mime = String(item.mime || item.origMime || '');
+      return item.kind === 'pdf' || /\.pdf$/i.test(nm) || /^application\/pdf$/i.test(mime);
+    }
+    function isAudioItem(item) {
+      if (!item || item.isThumb) return false;
+      const nm = String(item.name || item.sourceRef || item.rel || '');
+      const mime = String(item.mime || item.origMime || '');
+      return item.kind === 'audio' || /\.(mp3|wav|ogg|m4a|flac|aac|weba)$/i.test(nm) || /^audio\//i.test(mime);
+    }
+    function isPdfOrAudioIndividuallyExcluded(item, cs) {
+      if (!item || item.isThumb || !cs) return false;
+      if (cs.excludePdfFromCloudPack && isPdfItem(item)) return true;
+      if (cs.excludeAudioFromCloudPack && isAudioItem(item)) return true;
+      return false;
+    }
+    function isLargePdfOrAudioExcluded(item, byteSize, cs) {
+      if (!item || item.isThumb) return false;
+      const limMB = Number(cs && cs.excludeLargePdfOverMB);
+      if (!(limMB > 0)) return false;
+      const sz = Number(byteSize) || 0;
+      if (sz <= limMB * 1024 * 1024) return false;
+      return isPdfItem(item) || isAudioItem(item);
+    }
 
-    function computeCommonAssetUsage() {
-      const commonList = Array.isArray(appState.imageAssets) ? appState.imageAssets : [];
+    function computeCommonAssetUsage(srcState) {
+      const st = srcState || appState;
+      const commonList = Array.isArray(st.imageAssets) ? st.imageAssets : [];
       const byRef = new Map();
       commonList.forEach(a => {
         if (!a || typeof a !== 'object') return;
@@ -2413,12 +4445,20 @@
           else if (v && typeof v === 'object') scanRoomTree(v, scId);
         }
       };
-      (appState.scenarios || []).forEach(sc => {
+      (st.scenarios || []).forEach(sc => {
         if (!sc || !sc.id) return;
+        if (sc._detailHydrated === false && Array.isArray(sc.usedAssetIds)) {
+          sc.usedAssetIds.forEach(cid => {
+            if (!cid) return;
+            if (!usageMap.has(cid)) usageMap.set(cid, new Set());
+            usageMap.get(cid).add(sc.id);
+          });
+          return;
+        }
         if (Array.isArray(sc.ccfRooms)) scanRoomTree(sc.ccfRooms, sc.id);
         if (Array.isArray(sc.images)) scanRoomTree(sc.images, sc.id);
       });
-      if (Array.isArray(appState.unlinkedCcfRooms)) scanRoomTree(appState.unlinkedCcfRooms, '_default');
+      if (Array.isArray(st.unlinkedCcfRooms)) scanRoomTree(st.unlinkedCcfRooms, '_default');
       return usageMap;
     }
 
@@ -2463,17 +4503,18 @@
       return null;
     }
 
-    function collectSyncCandidates(cs, skipScenarioIds) {
+    function collectSyncCandidates(cs, skipScenarioIds, fullState) {
+      const st = fullState || appState;
       const candidates = [];
       const seenKeys = new Set();
-      const usageMap = computeCommonAssetUsage();
+      const usageMap = computeCommonAssetUsage(st);
 
-      if (appState.botAvatarData) {
-        pushCandidate(candidates, seenKeys, refToCandidate(appState.botAvatarData, 'bot_avatar.webp', '_common', false, { kind: 'image' }));
+      if (st.botAvatarData) {
+        pushCandidate(candidates, seenKeys, refToCandidate(st.botAvatarData, 'bot_avatar.webp', '_common', false, { kind: 'image' }));
       }
 
       // 1) 全シナリオの表紙・ホバーサムネイルは常に軽量WebP同期 (meta/thumbs_pack.zip)
-      (appState.scenarios || []).forEach(sc => {
+      (st.scenarios || []).forEach(sc => {
         if (!sc) return;
         const thumbList = [sc.imageUrl, ...(Array.isArray(sc.hoverImages) ? sc.hoverImages : [])].filter(Boolean);
         thumbList.forEach((srcUrl, idx) => {
@@ -2484,28 +4525,35 @@
         if (!isScenarioAssetsEligible(sc, cs)) return;
         if (skipScenarioIds && sc.id != null && skipScenarioIds.has(String(sc.id))) return;
 
+        const excludeZip = !(cs && cs.excludeRawDistributionZip === false);
+        const pushScenarioCand = cand => {
+          if (!cand) return;
+          if (excludeZip && isDistributionZipExcluded(cand, cs)) return;
+          if (isPdfOrAudioIndividuallyExcluded(cand, cs)) return;
+          pushCandidate(candidates, seenKeys, cand);
+        };
         // 2) 対象シナリオの実体ファイル（画像・資料・ZIP未解凍・部屋素材）
-        if (sc.imageUrl) pushCandidate(candidates, seenKeys, refToCandidate(sc.imageUrl, 'cover.png', sc.id, false, { kind: 'image' }));
-        (sc.hoverImages || []).forEach((u, idx) => pushCandidate(candidates, seenKeys, refToCandidate(u, `hover_${idx}.png`, sc.id, false, { kind: 'image' })));
+        if (sc.imageUrl) pushScenarioCand(refToCandidate(sc.imageUrl, 'cover.png', sc.id, false, { kind: 'image' }));
+        (sc.hoverImages || []).forEach((u, idx) => pushScenarioCand(refToCandidate(u, `hover_${idx}.png`, sc.id, false, { kind: 'image' })));
         (sc.images || []).forEach(im => {
           if (!im) return;
-          pushCandidate(candidates, seenKeys, refToCandidate(im.dataUrl || im.path || im.rel, im.name || 'asset', sc.id, false, { kind: 'image' }));
+          pushScenarioCand(refToCandidate(im.dataUrl || im.path || im.rel, im.name || 'asset', sc.id, false, { kind: 'image' }));
           if (IS_ELECTRON && im.rel && DATA_ROOT && path) {
-            pushCandidate(candidates, seenKeys, refToCandidate(path.resolve(DATA_ROOT, im.rel), im.name, sc.id, false, { kind: 'image', rel: im.rel }));
+            pushScenarioCand(refToCandidate(path.resolve(DATA_ROOT, im.rel), im.name, sc.id, false, { kind: 'image', rel: im.rel }));
           }
         });
         const _docBase = s => (typeof path !== 'undefined' && path && typeof path.basename === 'function') ? path.basename(s) : String(s || '').split(/[\\/]/).pop();
         (sc.docs || []).forEach(d => {
           if (!d) return;
           const docNameHint = d.origName || (d.path ? _docBase(d.path) : '') || (d.rel ? _docBase(d.rel) : '') || d.name;
-          if (d.ref) pushCandidate(candidates, seenKeys, refToCandidate(d.ref, docNameHint, sc.id, false, { kind: 'doc', rel: d.rel || '' }));
-          if (d.path) pushCandidate(candidates, seenKeys, refToCandidate(d.path, docNameHint, sc.id, false, { kind: 'doc', rel: d.rel || '' }));
+          if (d.ref) pushScenarioCand(refToCandidate(d.ref, docNameHint, sc.id, false, { kind: 'doc', rel: d.rel || '' }));
+          if (d.path) pushScenarioCand(refToCandidate(d.path, docNameHint, sc.id, false, { kind: 'doc', rel: d.rel || '' }));
           if (IS_ELECTRON && d.rel && DATA_ROOT && path) {
-            pushCandidate(candidates, seenKeys, refToCandidate(path.resolve(DATA_ROOT, d.rel), docNameHint, sc.id, false, { kind: 'doc', rel: d.rel }));
+            pushScenarioCand(refToCandidate(path.resolve(DATA_ROOT, d.rel), docNameHint, sc.id, false, { kind: 'doc', rel: d.rel }));
           }
         });
-        if (sc.sourcePath && /\.zip$/i.test(sc.sourcePath)) {
-          pushCandidate(candidates, seenKeys, refToCandidate(sc.sourcePath, path ? path.basename(sc.sourcePath) : 'archive.zip', sc.id, false, { kind: 'zip' }));
+        if (!excludeZip && sc.sourcePath && /\.zip$/i.test(sc.sourcePath)) {
+          pushScenarioCand(refToCandidate(sc.sourcePath, path ? path.basename(sc.sourcePath) : 'archive.zip', sc.id, false, { kind: 'zip' }));
         }
         const scanAnyRefs = obj => {
           if (!obj || typeof obj !== 'object') return;
@@ -2516,9 +4564,9 @@
               const kindHint = (k === 'sePath' || k === 'seDataUrl' || obj.type === 'audio') ? 'audio'
                 : (obj.type === 'pdf' ? 'pdf' : (obj.type === 'zip' ? 'zip' : 'asset'));
               if (v.startsWith('@img:') || v.startsWith('blob:') || v.startsWith('data:image/') || v.startsWith('idb-asset://')) {
-                pushCandidate(candidates, seenKeys, refToCandidate(v, obj.name || obj.seName || k, sc.id, false, { kind: kindHint }));
+                pushScenarioCand(refToCandidate(v, obj.name || obj.seName || k, sc.id, false, { kind: kindHint }));
               } else if (IS_ELECTRON && (k === 'path' || k === 'filePath' || k === 'sePath' || k === 'imgPath') && /^([A-Za-z]:[\\/]|\\\\|\/)/.test(v)) {
-                pushCandidate(candidates, seenKeys, refToCandidate(v, obj.name || obj.seName || '', sc.id, false, { kind: kindHint }));
+                pushScenarioCand(refToCandidate(v, obj.name || obj.seName || '', sc.id, false, { kind: kindHint }));
               }
             } else if (v && typeof v === 'object') {
               scanAnyRefs(v);
@@ -2538,7 +4586,10 @@
         const isAssigned = !!(usedSc && usedSc.size > 0);
         if (!isAssigned && !a.cloudAlwaysCarry) return;
         const src = a.dataUrl || a.ref || a.path || (IS_ELECTRON && a.rel && DATA_ROOT && path ? path.resolve(DATA_ROOT, a.rel) : '');
-        pushCandidate(candidates, seenKeys, refToCandidate(src, a.name || 'common_asset', '_common', false, { kind: a.type || 'common' }));
+        const cand = refToCandidate(src, a.name || 'common_asset', '_common', false, { kind: a.type || 'common' });
+        if (cand && !isDistributionZipExcluded(cand, cs) && !isPdfOrAudioIndividuallyExcluded(cand, cs)) {
+          pushCandidate(candidates, seenKeys, cand);
+        }
       });
 
       return { candidates, usageMap };
@@ -2572,8 +4623,28 @@
       if (!cloudUploadQueue.length) return 0;
       if (typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return 0;
       const cs = getSettings();
-      const liveScIds = new Set((appState.scenarios || []).filter(Boolean).map(s => String(s.id)));
-      const eligibleScIds = new Set((appState.scenarios || []).filter(s => isScenarioAssetsEligible(s, cs)).map(s => String(s.id)));
+      const scById = new Map();
+      (appState.scenarios || []).forEach(s => { if (s && s.id != null) scById.set(String(s.id), s); });
+      const liveScIds = new Set(scById.keys());
+      const eligibleScIds = new Set();
+      if (cs.uploadScope === 'all') {
+        liveScIds.forEach(id => eligibleScIds.add(id));
+      } else {
+        const queuedSids = new Set(cloudUploadQueue.filter(q => q && q.packType === 'scenario' && q.scenarioId).map(q => String(q.scenarioId)));
+        for (const sid of queuedSids) {
+          const sc = scById.get(sid);
+          if (!sc) continue;
+          if (isScenarioAssetsEligible(sc, cs)) {
+            eligibleScIds.add(sid);
+            continue;
+          }
+          if (sc._detailHydrated === false) {
+            const det = await readScenarioDetailAsync(sid).catch(() => null);
+            const mergedSc = det ? Object.assign({}, sc, det) : sc;
+            if (isScenarioAssetsEligible(mergedSc, cs)) eligibleScIds.add(sid);
+          }
+        }
+      }
       const before = cloudUploadQueue.length;
       const seenPack = new Set();
 
@@ -2616,8 +4687,9 @@
       return 0;
     }
 
-    function buildCloudMetadataPayload(usageMap) {
-      const stateCopy = window.getAppStateForSync ? window.getAppStateForSync({ forCloud: true }) : JSON.parse(serializeState(appState));
+    async function buildCloudMetadataPayload(usageMap, fullState) {
+      const srcFull = fullState || (typeof buildFullExportState === 'function' ? await buildFullExportState() : appState);
+      const stateCopy = sanitizeForCloudSync(srcFull);
       if (stateCopy && Array.isArray(stateCopy.scenarios)) {
         stateCopy.scenarios.forEach(sc => {
           if (sc && typeof sc === 'object' && 'docTexts' in sc) delete sc.docTexts;
@@ -2970,7 +5042,9 @@
     async function syncMetadataToTargets(targets, usageMap, opts) {
       const o = opts || {};
       if (pruneManifestData()) manifestDirty = true;
-      const payload = buildCloudMetadataPayload(usageMap);
+      const fullState = await buildFullExportState();
+      const effectiveUsage = usageMap || computeCommonAssetUsage(fullState);
+      const payload = await buildCloudMetadataPayload(effectiveUsage, fullState);
 
       let currentMetaHash = '';
       try {
@@ -3166,6 +5240,7 @@
             refToSha[info.refKey] = prev;
           }
           unpacked++;
+          if ((unpacked & 7) === 0) await yieldSyncMain({ respectBusy: true, maxWaitMs: 250 });
         } catch (e) {
           console.warn('[CloudSync] unpack thumb entry failed:', info.entry, e);
         }
@@ -3183,6 +5258,7 @@
             thumbBatch.push({ key: base, blob });
             if (thumbBatch.length >= THUMB_IDB_BATCH) await flushThumbBatch();
             unpacked++;
+            if ((unpacked & 7) === 0) await yieldSyncMain({ respectBusy: true, maxWaitMs: 250 });
           }
         } catch (_) {}
       }
@@ -3332,7 +5408,8 @@
             if (remotePayload && remotePayload.state) {
               const lastSyncAt = getLastCloudSyncAt();
               if (!lastSyncAt || Number(remotePayload.exportedAt || 0) > lastSyncAt) {
-                const local = window.getAppStateForSync({ forCloud: true });
+                const fullLocal = await buildFullExportState();
+                const local = sanitizeForCloudSync(fullLocal);
                 window._lastCloudConflictCount = 0;
                 const merged = window.mergeCloudStates(local, remotePayload.state);
                 await window.applyMergedState(merged, { fromCloud: true });
@@ -3374,7 +5451,7 @@
       try { return await run; } finally { if (pullManifestInFlight === run) pullManifestInFlight = null; }
     }
 
-    async function computePackHash(items) {
+    async function computePackHash(items, policySig) {
       const sigList = items.map(it => ({
         sha256: it.sha256 || '',
         name: it.name || '',
@@ -3382,7 +5459,8 @@
         isThumb: !!it.isThumb
       }));
       sigList.sort((a, b) => (a.sha256 + '|' + a.name + '|' + a.kind + '|' + (a.isThumb ? '1' : '0')).localeCompare(b.sha256 + '|' + b.name + '|' + b.kind + '|' + (b.isThumb ? '1' : '0')));
-      return await window.CloudCodec.sha256Hex(new TextEncoder().encode(JSON.stringify(sigList)));
+      const payloadStr = policySig ? (policySig + '|' + JSON.stringify(sigList)) : JSON.stringify(sigList);
+      return await window.CloudCodec.sha256Hex(new TextEncoder().encode(payloadStr));
     }
 
     function toQueueItemMetadata(it) {
@@ -3467,6 +5545,8 @@
       }
 
       await purgeUploadQueue({ skipSave: true });
+      const imgMode = getImageCompressMode(targets.cs);
+      const policySig = getPackPolicySig(targets.cs);
       const queuedPackKeys = new Set(cloudUploadQueue.map(q => q && q.packKey).filter(Boolean));
       const skipScenarioIds = new Set();
       if (!wasDriveRecreated && !o.forceRescan && typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) {
@@ -3481,14 +5561,16 @@
           if (!hasG || !hasF) continue;
           const pm = packManifest[packKey];
           const pmUpdated = Number(pm && pm.updatedAt || 0);
-          const scUpdated = Math.max(Number(sc.updatedAt || 0), Number(sc.detailEditedAt || 0));
-          if (pm && pm.packHash && pmUpdated > scUpdated) {
+          const scUpdated = Math.max(Number(sc.updatedAt || 0), Number(sc.detailEditedAt || 0), lastPackPolicyChangedAt);
+          const policyUnchanged = !pm || !pm.policySig || pm.policySig === policySig;
+          if (pm && pm.packHash && policyUnchanged && pmUpdated > scUpdated) {
             skipScenarioIds.add(sid);
           }
         }
       }
-      const { candidates, usageMap } = collectSyncCandidates(targets.cs, skipScenarioIds);
-      const compressWebp = targets.cs.compressImagesWebp !== false;
+      const fullForCandidates = await buildFullExportState();
+      const { candidates, usageMap } = collectSyncCandidates(targets.cs, skipScenarioIds, fullForCandidates);
+      const compressWebp = imgMode !== 'none';
 
       const nextScenarioAssets = {};
       const packBuckets = new Map(); // packKey -> { packType, packKey, packName, folderSub, scenarioId, items: [], missingLocal: 0 }
@@ -3519,7 +5601,31 @@
           const myIdx = nextCandIdx++;
           if (myIdx >= candidates.length) break;
           const item = candidates[myIdx];
-          const fp = await computeAssetFingerprint(item, item.isThumb ? false : compressWebp);
+          if (isDistributionZipExcluded(item, targets.cs) || isPdfOrAudioIndividuallyExcluded(item, targets.cs)) {
+            fpResults[myIdx] = { item, excluded: true };
+            doneCandCount++;
+            continue;
+          }
+          // 巨大PDF/音声は読み込み前にサイズ検査して除外（メモリ節約）
+          if (!item.isThumb && Number(targets.cs.excludeLargePdfOverMB) > 0) {
+            let preSize = 0;
+            if (item.sourceType === 'fsPath' && IS_ELECTRON && fs && item.sourceRef) {
+              try { const st = await fs.promises.stat(item.sourceRef); if (st && st.isFile()) preSize = st.size; } catch (_) {}
+            } else if (item.sourceType === 'idbAsset' && window.WebBridge && item.sourceRef) {
+              try { const rec = await WebBridge.getAssetRecord(item.sourceRef); if (rec && rec.size) preSize = Number(rec.size) || 0; } catch (_) {}
+            }
+            if (preSize > 0 && isLargePdfOrAudioExcluded(item, preSize, targets.cs)) {
+              fpResults[myIdx] = { item, excluded: true };
+              doneCandCount++;
+              continue;
+            }
+          }
+          const fp = await computeAssetFingerprint(item, item.isThumb ? 'none' : imgMode, targets.cs);
+          if (fp && (isPdfOrAudioIndividuallyExcluded(Object.assign({}, item, { mime: fp.mime || item.mime, origMime: fp.origMime || item.origMime }), targets.cs) || isLargePdfOrAudioExcluded(item, fp.size, targets.cs))) {
+            fpResults[myIdx] = { item, excluded: true };
+            doneCandCount++;
+            continue;
+          }
           const localAvail = (fp && fp.sha256) ? await isItemLocallyAvailable(item, fp.sha256) : false;
           fpResults[myIdx] = { item, fp, localAvail };
           doneCandCount++;
@@ -3534,7 +5640,7 @@
       const ABS_WIN_RE = /^[A-Za-z]:[\\/]/;
       for (let i = 0; i < fpResults.length; i++) {
         const resEntry = fpResults[i];
-        if (!resEntry) continue;
+        if (!resEntry || resEntry.excluded) continue;
         const { item, fp, localAvail } = resEntry;
 
         const pType = item.isThumb ? 'thumbs' : ((item.scenarioId && item.scenarioId !== '_common' && item.scenarioId !== '_settings') ? 'scenario' : 'common');
@@ -3659,7 +5765,7 @@
           continue;
         }
 
-        const packHash = await computePackHash(bucket.items);
+        const packHash = await computePackHash(bucket.items, bucket.packType === 'thumbs' ? '' : policySig);
         const remoteMeta = packManifest[bucket.packKey];
         const remoteHash = (remoteMeta && remoteMeta.packHash) || (bucket.packType === 'thumbs' ? remoteThumbsPackHash : '') || '';
         const gPropHash = (gFile && gFile.appProperties && gFile.appProperties.packHash) || '';
@@ -3672,19 +5778,21 @@
           }
         }
 
+        const forceRepackThis = !!(o.forceRepack && bucket.packType !== 'thumbs');
+        const cleanReplaceThis = !!(o.cleanReplace && bucket.packType !== 'thumbs');
         const needTargets = [];
         if (targets.gdrive) {
           const thumbsUnchangedG = bucket.packType === 'thumbs' && !!(gdriveMetaSet && gdriveMetaSet.has('thumbs_pack.zip')) && (
             (localThumbsInputHash && localThumbsInputHash === packHash) ||
             (gLocalThumbHash && gLocalThumbHash === packHash)
           );
-          if (!thumbsUnchangedG && (!gFile || (gPropHash ? gPropHash !== packHash : remoteHash !== packHash))) {
+          if (forceRepackThis || (!thumbsUnchangedG && (!gFile || (gPropHash ? gPropHash !== packHash : remoteHash !== packHash)))) {
             needTargets.push('gdrive');
           }
         }
         if (targets.folder) {
           const thumbsUnchangedF = bucket.packType === 'thumbs' && fHas && !!localThumbsInputHash && localThumbsInputHash === packHash;
-          if (!thumbsUnchangedF && (!fHas || remoteHash !== packHash)) {
+          if (forceRepackThis || (!thumbsUnchangedF && (!fHas || remoteHash !== packHash))) {
             needTargets.push('folder');
           }
         }
@@ -3693,7 +5801,7 @@
         const existingIdx = cloudUploadQueue.findIndex(q => q.packKey === bucket.packKey);
         if (existingIdx >= 0) {
           const ex = cloudUploadQueue[existingIdx];
-          if (ex.packHash === packHash && needTargets.every(t => Array.isArray(ex.targets) && ex.targets.includes(t))) {
+          if (!forceRepackThis && !cleanReplaceThis && ex.packHash === packHash && needTargets.every(t => Array.isArray(ex.targets) && ex.targets.includes(t))) {
             continue;
           }
           cloudUploadQueue.splice(existingIdx, 1);
@@ -3707,7 +5815,10 @@
           folderSub: bucket.folderSub,
           scenarioId: bucket.scenarioId,
           packHash,
+          policySig: bucket.packType !== 'thumbs' ? policySig : '',
+          imageCompressMode: bucket.packType !== 'thumbs' ? imgMode : 'none',
           compressWebp: bucket.packType !== 'thumbs' && compressWebp,
+          cleanReplace: cleanReplaceThis,
           items: bucket.items.map(toQueueItemMetadata),
           targets: needTargets,
           createdAt: Date.now()
@@ -3726,7 +5837,11 @@
       return { enqueued: added, targets };
     }
 
-    async function buildPackZipBytes(packItem, targets) {
+    async function buildPackZipBytes(packItem, targets, opts) {
+      const o = opts || {};
+      const isUrgent = !!(o.manual || o.priority === 'high') || exitFlowActive;
+      const prio = isUrgent ? 'high' : 'low';
+      const yieldOpts = { respectBusy: !isUrgent, maxWaitMs: 350 };
       const MAX_SINGLE_PACK_FILE_BYTES = 64 * 1024 * 1024;
       const MAX_TOTAL_PACK_BYTES = 160 * 1024 * 1024;
       const zipEntries = [];
@@ -3742,7 +5857,7 @@
           for (const sub of (packItem.items || [])) {
             let res = null;
             try {
-              res = await resolveSourceBytes(sub, false);
+              res = await resolveSourceBytes(sub, false, { priority: prio });
             } catch (_) {}
             if (!res || !res.bytes) continue;
 
@@ -3772,6 +5887,7 @@
               mime: 'image/webp',
               size: res.bytes.byteLength
             });
+            if ((thumbsIndex.length & 3) === 0) await yieldSyncMain(yieldOpts);
           }
 
           // 既存 thumbs_pack.zip があれば、この端末にローカル実体が無い他端末サムネイルを保全マージ
@@ -3783,13 +5899,14 @@
               if (tf && tf.id) prevZip = await downloadDriveFile(tf.id);
             }
             if (prevZip && prevZip.byteLength) {
-              const zr = await readZipEntries(prevZip);
+              const zr = await readZipEntries(prevZip, { priority: prio });
               const eMap = new Map();
               zr.entries.forEach(e => { if (e && !e.dir) eMap.set(e.name, e); });
               const idxEnt = eMap.get('index.json');
               if (idxEnt) {
                 const prevIdx = JSON.parse(new TextDecoder().decode(await zr.readEntry(idxEnt)));
                 const liveScIds = new Set((appState.scenarios || []).filter(Boolean).map(s => String(s.id)));
+                let mergeCount = 0;
                 for (const pi of (prevIdx && Array.isArray(prevIdx.thumbs) ? prevIdx.thumbs : [])) {
                   if (!pi || !pi.entry) continue;
                   if (pi.scenarioId && !liveScIds.has(String(pi.scenarioId))) continue;
@@ -3810,6 +5927,7 @@
                   if (pi.imgHash) coveredImgHashes.add(pi.imgHash);
                   if (pi.refKey) coveredRefKeys.add(pi.refKey);
                   thumbsIndex.push(Object.assign({}, pi, { entry: ep }));
+                  if ((++mergeCount & 7) === 0) await yieldSyncMain(yieldOpts);
                 }
               }
             }
@@ -3823,15 +5941,21 @@
             thumbs: thumbsIndex
           });
           zipEntries.push({ name: 'index.json', data: indexJson, store: false });
-          const bytes = await zipBytesFromEntries(zipEntries);
+          const bytes = (window.TakuBgScheduler && typeof window.TakuBgScheduler.enqueue === 'function')
+            ? await window.TakuBgScheduler.enqueue(() => zipBytesFromEntries(zipEntries, { priority: prio }), { priority: prio, key: 'pack-zip:' + (packItem.packKey || 'thumbs') })
+            : await zipBytesFromEntries(zipEntries, { priority: prio });
           return { bytes, itemCount: thumbsIndex.length };
         }
 
         // シナリオ単位パック (assets/scenario_<id>.zip) または 共通マイライブラリ (assets/common_library.zip)
         const assetsIndex = [];
-        const compressWebp = !!packItem.compressWebp;
+        const packCs = (targets && targets.cs) || getSettings();
+        const packImgMode = packItem.imageCompressMode || (packItem.compressWebp ? 'high_orig' : 'none');
         let totalPackBytes = 0;
         for (const sub of (packItem.items || [])) {
+          if (isDistributionZipExcluded(sub, packCs) || isPdfOrAudioIndividuallyExcluded(sub, packCs)) {
+            continue;
+          }
           if (totalPackBytes >= MAX_TOTAL_PACK_BYTES) {
             console.warn('[CloudSync] 1パック累計160MB上限に達したためエントリをスキップ:', packItem.packName, sub && sub.name);
             continue;
@@ -3839,6 +5963,10 @@
           if (sub && sub.sourceType === 'fsPath' && IS_ELECTRON && fs && sub.sourceRef) {
             try {
               const st = await fs.promises.stat(sub.sourceRef);
+              if (st && isLargePdfOrAudioExcluded(sub, st.size, packCs)) {
+                console.warn('[CloudSync] 容量上限超のPDF/音声のためパック同期から除外:', sub.name || sub.sourceRef, `${(st.size / (1024 * 1024)).toFixed(1)}MB`);
+                continue;
+              }
               if (st && st.size > MAX_SINGLE_PACK_FILE_BYTES) {
                 console.warn('[CloudSync] 64MB超の巨大ファイルのためパック同期をスキップ:', sub.name || sub.sourceRef, `${(st.size / (1024 * 1024)).toFixed(1)}MB`);
                 continue;
@@ -3847,13 +5975,22 @@
           }
           let res = null;
           try {
-            res = await resolveSourceBytes(sub, compressWebp);
+            res = await resolveSourceBytes(sub, packImgMode, { priority: prio });
           } catch (readErr) {
             console.warn('[CloudSync] ZIPパッキング読み取り/変換エラー（スキップ）:', sub.name, readErr);
             continue;
           }
           if (!res || !res.bytes) continue;
 
+          if (isPdfOrAudioIndividuallyExcluded(Object.assign({}, sub, { mime: res.mime || sub.mime, origMime: res.origMime || sub.origMime }), packCs)) {
+            res.bytes = null;
+            continue;
+          }
+          if (isLargePdfOrAudioExcluded(Object.assign({}, sub, { mime: res.mime || sub.mime }), res.bytes.byteLength, packCs)) {
+            console.warn('[CloudSync] 容量上限超のPDF/音声のためパック同期から除外:', sub.name || sub.sourceRef, `${(res.bytes.byteLength / (1024 * 1024)).toFixed(1)}MB`);
+            res.bytes = null;
+            continue;
+          }
           if (res.bytes.byteLength > MAX_SINGLE_PACK_FILE_BYTES) {
             console.warn('[CloudSync] 64MB超の巨大ファイルのためパック同期をスキップ:', sub.name || sub.sourceRef, `${(res.bytes.byteLength / (1024 * 1024)).toFixed(1)}MB`);
             res.bytes = null;
@@ -3915,6 +6052,7 @@
             rel: sub.rel || '',
             scenarioId: sub.scenarioId || packItem.scenarioId || ''
           });
+          await yieldSyncMain(yieldOpts);
         }
 
         const indexJson = JSON.stringify({
@@ -3927,7 +6065,9 @@
           assets: assetsIndex
         });
         zipEntries.push({ name: 'index.json', data: indexJson, store: false });
-        const bytes = await zipBytesFromEntries(zipEntries);
+        const bytes = (window.TakuBgScheduler && typeof window.TakuBgScheduler.enqueue === 'function')
+          ? await window.TakuBgScheduler.enqueue(() => zipBytesFromEntries(zipEntries, { priority: prio }), { priority: prio, key: 'pack-zip:' + (packItem.packKey || packItem.packName || 'pack') })
+          : await zipBytesFromEntries(zipEntries, { priority: prio });
         return { bytes, itemCount: assetsIndex.length };
       } finally {
         zipEntries.length = 0;
@@ -3997,7 +6137,10 @@
               const needF = targets.folder && itemTargets.includes('folder');
               if (!needG && !needF) return { item, status: 'done' };
 
-              const built = await buildPackZipBytes(item, targets);
+              const built = await buildPackZipBytes(item, targets, {
+                manual: !!(o.manual || o.priority || exitFlowActive),
+                priority: (o.manual || o.priority || exitFlowActive) ? 'high' : 'low'
+              });
               if (!built || !built.bytes || !built.bytes.byteLength) {
                 console.warn('[CloudSync] ZIPパック生成対象が空のためスキップ:', item.packName);
                 return { item, status: 'skip' };
@@ -4013,6 +6156,8 @@
                   const targetFid = isMeta ? activeFIds.meta : activeFIds.assets;
                   const targetMap = isMeta ? gdriveMetaSet : gdriveAssetSet;
                   const existing = targetMap ? targetMap.get(item.packName) : null;
+                  const isCleanReplace = !!(item.cleanReplace || o.cleanReplace) && !isMeta;
+                  const oldFileId = (existing && existing.id) ? existing.id : null;
                   const uploadAppProps = {
                     packType: String(item.packType || ''),
                     packHash: String(item.packHash || ''),
@@ -4021,7 +6166,23 @@
                   if (item.packType === 'thumbs') {
                     uploadAppProps.localThumbsInputHash = String(item.packHash || '');
                   }
-                  const uploaded = await uploadDriveResumable(targetFid, item.packName, zipBytes, 'application/zip', existing ? existing.id : null, uploadAppProps, { signal: ctl ? ctl.signal : undefined, timeoutMs: uploadTimeoutMs });
+                  // 再圧縮クリーン差し替え時は旧ファイルIDへPATCHせず新規POST作成→成功直後に旧IDを完全削除（旧リビジョン残存による容量圧迫を防止）
+                  const uploaded = await uploadDriveResumable(
+                    targetFid,
+                    item.packName,
+                    zipBytes,
+                    'application/zip',
+                    isCleanReplace ? null : oldFileId,
+                    uploadAppProps,
+                    { signal: ctl ? ctl.signal : undefined, timeoutMs: uploadTimeoutMs }
+                  );
+                  if (isCleanReplace && oldFileId && uploaded && uploaded.id && uploaded.id !== oldFileId) {
+                    try {
+                      await deleteDriveFile(oldFileId, { fallbackToTrash: true });
+                    } catch (delErr) {
+                      console.warn('[CloudSync] クリーン差し替え後の旧ファイル削除に失敗（新ファイルは保存済み）:', item.packName, oldFileId, delErr);
+                    }
+                  }
                   if (targetMap) targetMap.set(item.packName, uploaded);
                 }
                 if (needF) {
@@ -4033,6 +6194,7 @@
                 packManifest[item.packKey] = {
                   packName: item.packName,
                   packHash: item.packHash || '',
+                  policySig: item.policySig || '',
                   packType: item.packType,
                   scenarioId: item.scenarioId || '',
                   updatedAt: Date.now(),
@@ -4071,6 +6233,10 @@
           };
 
           while (cloudUploadQueue.length && !exitSkipped && myGen === queueResetGen) {
+            if (!o.manual && !o.priority && !exitFlowActive && window.TakuBgScheduler && window.TakuBgScheduler.isUserBusy()) {
+              await window.TakuBgScheduler.waitUntilIdle(600);
+              if (exitSkipped || myGen !== queueResetGen) break;
+            }
             const batch = cloudUploadQueue.slice(0, BATCH_SIZE);
             const results = await Promise.all(batch.map(uploadOnePack));
             if (myGen !== queueResetGen) break;
@@ -4193,6 +6359,11 @@
 
     function scheduleSync(reason, opts) {
       const o = opts || {};
+      if (!o.force && saveBatchDepth > 0) {
+        saveBatchRequested = true;
+        saveBatchSkipCloud = false;
+        return;
+      }
       clearTimeout(syncScheduleTimer);
       syncScheduleTimer = null;
       if (o.force) {
@@ -4632,6 +6803,9 @@
       if (extractingDocTextIds.has(key)) return { extracted: 0, total: 0, busy: true };
       const sc = appState.scenarios.find(s => s && String(s.id) === key);
       if (!sc) return { extracted: 0, total: 0 };
+      if (sc._detailHydrated === false) {
+        await ensureScenarioHydrated(key);
+      }
       const extractor = (window.CCFScan && window.CCFScan.extractFullTextFromDoc) || (window.CCF && CCF.pdfText && CCF.pdfText.extractFullTextFromDoc);
       if (typeof extractor !== 'function') return { extracted: 0, total: 0 };
 
@@ -4743,6 +6917,9 @@
       if (!key || typeof appState === 'undefined' || !Array.isArray(appState.scenarios)) return { converted: 0, total: 0 };
       const sc = appState.scenarios.find(s => s && String(s.id) === key);
       if (!sc) return { converted: 0, total: 0 };
+      if (sc._detailHydrated === false) {
+        await ensureScenarioHydrated(key);
+      }
       if (typeof window.convertSourceToWebpRef !== 'function') {
         if (!o.silent && typeof toast === 'function') toast('⚠️ 画像変換機能が利用できません');
         return { converted: 0, total: 0 };
@@ -5142,7 +7319,8 @@
         }
         if (!zipBytes || !zipBytes.byteLength) return { found: false, extracted: 0 };
 
-        const zr = await readZipEntries(zipBytes);
+        const isUrgent = !!(o.manual || o.priority || o.showProgress);
+        const zr = await readZipEntries(zipBytes, { priority: isUrgent ? 'high' : 'normal' });
         const entryMap = new Map();
         zr.entries.forEach(e => { if (e && !e.dir) entryMap.set(e.name, e); });
 
@@ -5231,6 +7409,7 @@
             }
           }
           extracted++;
+          if ((extracted & 3) === 0) await yieldSyncMain({ respectBusy: !isUrgent, maxWaitMs: 300 });
         }
 
         if (idbMetaChanged) await persistIdbAssetMeta();
@@ -5868,18 +8047,26 @@
       return { released: totalReleased };
     }
 
-    // ---- 🧹 クラウドの未使用ファイル整理 ----
-    async function collectAllReferencedCloudShas() {
+    // ---- 🧹 クラウドの未使用・対象外ファイル整理 ----
+    async function collectAllReferencedCloudShas(fullStateArg) {
       const used = new Set();
       const cs = getSettings();
-      const allCs = { ...cs, uploadScope: 'all' };
-      const { candidates } = collectSyncCandidates(allCs);
+      const fullState = fullStateArg || await buildFullExportState();
+      const { candidates } = collectSyncCandidates(cs, null, fullState);
+      const imgMode = getImageCompressMode(cs);
       for (const item of candidates) {
-        const fp = await computeAssetFingerprint(item, item.isThumb ? false : (cs.compressImagesWebp !== false));
+        const fp = await computeAssetFingerprint(item, item.isThumb ? 'none' : imgMode, cs);
         if (fp && fp.sha256) used.add(fp.sha256.toLowerCase());
       }
-      (appState.scenarios || []).forEach(sc => {
+      (fullState.scenarios || []).forEach(sc => {
         if (!sc || !sc.id) return;
+        // 表紙・ホバー画像のサムネイルSHAは全シナリオ常に保護
+        const thumbSrcs = [sc.imageUrl, ...(Array.isArray(sc.hoverImages) ? sc.hoverImages : [])].filter(Boolean);
+        thumbSrcs.forEach(u => {
+          const r = refToSha[u];
+          if (r && r.thumbSha) used.add(String(r.thumbSha).toLowerCase());
+        });
+        if (!isScenarioAssetsEligible(sc, cs)) return;
         const inv = collectScenarioAssetInventory(sc);
         inv.imgHashes.forEach(h => {
           const r = refToSha['@img:' + h];
@@ -5915,19 +8102,30 @@
       if (appState.botAvatarData && refToSha[appState.botAvatarData] && refToSha[appState.botAvatarData].fullSha) {
         used.add(refToSha[appState.botAvatarData].fullSha.toLowerCase());
       }
-      cloudUploadQueue.forEach(q => { if (q && q.sha256) used.add(String(q.sha256).toLowerCase()); });
+      cloudUploadQueue.forEach(q => {
+        if (q && q.sha256) used.add(String(q.sha256).toLowerCase());
+        if (q && Array.isArray(q.items)) {
+          q.items.forEach(it => { if (it && it.sha256) used.add(String(it.sha256).toLowerCase()); });
+        }
+      });
       return used;
     }
 
     async function cleanupUnusedCloudAssets() {
+      const csNow = getSettings();
+      if (!isFileDirectOpen() && csNow.syncGDriveAssets !== false && (currentAuthUser || gdriveEmail) && (!isTokenUsable() || gdriveNeedsReauth)) {
+        await ensureValidGDriveToken({ interactive: true, skipSilent: true, force: true });
+      }
       const targets = await getActiveTargets(true);
       if (!targets.gdrive && !targets.folder) {
         if (typeof toast === 'function') toast('⚠️ Googleドライブまたは同期フォルダに接続してから実行してください');
         return;
       }
-      if (typeof toast === 'function') toast('🔍 クラウド上の未使用ファイル・旧バラバラ画像をスキャンしています…');
+      if (typeof toast === 'function') toast('🔍 クラウド上の未使用・対象外パックおよび旧単体ファイルをスキャンしています…');
       await pullManifestAndMeta({ silent: true });
-      const referenced = await collectAllReferencedCloudShas();
+      const fullState = await buildFullExportState();
+      const cs = getSettings();
+      const referenced = await collectAllReferencedCloudShas(fullState);
 
       const thumbShas = new Set();
       const shaOwnerPack = new Map(); // sha256 -> packName ('thumbs_pack.zip' | 'common_library.zip' | 'scenario_<id>.zip')
@@ -5970,9 +8168,18 @@
         });
       });
 
-      const liveScenarioPackNames = new Set(
-        (appState.scenarios || []).filter(s => s && s.id).map(s => getPackFileName('scenario', s.id))
-      );
+      const liveScenarioPackNames = new Set();
+      const eligibleScenarioPackNames = new Set();
+      const packNameToScenario = new Map();
+      (fullState.scenarios || []).forEach(s => {
+        if (!s || !s.id) return;
+        const pn = getPackFileName('scenario', s.id);
+        liveScenarioPackNames.add(pn);
+        packNameToScenario.set(pn, { id: String(s.id), title: s.title || String(s.id) });
+        if (isScenarioAssetsEligible(s, cs)) {
+          eligibleScenarioPackNames.add(pn);
+        }
+      });
 
       const gdriveDeleteList = [];
       const folderDeleteList = [];
@@ -5983,6 +8190,13 @@
         const ownerPack = shaOwnerPack.get(sha);
         if (ownerPack === 'thumbs_pack.zip' && hasThumbsPack) return 'legacy_migrated';
         if (ownerPack && assetNamesSet.has(ownerPack)) return 'legacy_migrated';
+        return '';
+      };
+
+      const classifyScenarioPack = name => {
+        if (!/^scenario_.+\.zip$/i.test(name)) return '';
+        if (!liveScenarioPackNames.has(name)) return 'unused_pack';
+        if (cs.uploadScope !== 'all' && !eligibleScenarioPackNames.has(name)) return 'out_of_scope_pack';
         return '';
       };
 
@@ -5999,8 +8213,21 @@
             if (reason) {
               gdriveDeleteList.push({ key: name, sha: lower, name, id: f.id, size: Number(f.size) || 0, meta: remoteManifest[lower] || null, reason });
             }
-          } else if (/^scenario_.+\.zip$/i.test(name) && !liveScenarioPackNames.has(name)) {
-            gdriveDeleteList.push({ key: name, sha: '', name, id: f.id, size: Number(f.size) || 0, meta: { name }, reason: 'unused_pack' });
+          } else {
+            const packReason = classifyScenarioPack(name);
+            if (packReason) {
+              const scInfo = packNameToScenario.get(name) || null;
+              gdriveDeleteList.push({
+                key: name,
+                sha: '',
+                name,
+                id: f.id,
+                size: Number(f.size) || 0,
+                scenarioId: scInfo ? scInfo.id : '',
+                meta: { name: scInfo ? `${scInfo.title} (${name})` : name },
+                reason: packReason
+              });
+            }
           }
         }
       }
@@ -6017,8 +8244,20 @@
             if (reason) {
               folderDeleteList.push({ key: fname, sha: lower, name: fname, size: Number(f.size) || 0, meta: remoteManifest[lower] || null, reason });
             }
-          } else if (/^scenario_.+\.zip$/i.test(fname) && !liveScenarioPackNames.has(fname)) {
-            folderDeleteList.push({ key: fname, sha: '', name: fname, size: Number(f.size) || 0, meta: { name: fname }, reason: 'unused_pack' });
+          } else {
+            const packReason = classifyScenarioPack(fname);
+            if (packReason) {
+              const scInfo = packNameToScenario.get(fname) || null;
+              folderDeleteList.push({
+                key: fname,
+                sha: '',
+                name: fname,
+                size: Number(f.size) || 0,
+                scenarioId: scInfo ? scInfo.id : '',
+                meta: { name: scInfo ? `${scInfo.title} (${fname})` : fname },
+                reason: packReason
+              });
+            }
           }
         }
       }
@@ -6029,53 +8268,111 @@
         if (!uniqueItems.has(uk)) uniqueItems.set(uk, x);
       });
       if (!uniqueItems.size) {
-        if (typeof toast === 'function') toast('✨ クラウド上に未使用ファイルや整理対象の旧バラバラ画像はありませんでした');
+        if (typeof toast === 'function') toast('✨ クラウド上に未使用ファイル・範囲外パック・旧単体ファイルはありませんでした');
         return;
       }
 
       let totalBytes = 0;
-      let unusedCount = 0;
-      let legacyCount = 0;
-      let unusedPackCount = 0;
+      let unusedCount = 0, unusedBytes = 0;
+      let legacyCount = 0, legacyBytes = 0;
+      let unusedPackCount = 0, unusedPackBytes = 0;
+      let outOfScopePackCount = 0, outOfScopePackBytes = 0;
       uniqueItems.forEach(x => {
         totalBytes += x.size;
-        if (x.reason === 'legacy_migrated') legacyCount++;
-        else if (x.reason === 'unused_pack') unusedPackCount++;
-        else unusedCount++;
+        if (x.reason === 'legacy_migrated') { legacyCount++; legacyBytes += x.size; }
+        else if (x.reason === 'unused_pack') { unusedPackCount++; unusedPackBytes += x.size; }
+        else if (x.reason === 'out_of_scope_pack') { outOfScopePackCount++; outOfScopePackBytes += x.size; }
+        else { unusedCount++; unusedBytes += x.size; }
       });
 
-      const mbStr = (totalBytes / (1024 * 1024)).toFixed(2);
-      const samples = [...uniqueItems.values()].slice(0, 8).map(x => {
-        const label = x.reason === 'legacy_migrated' ? '[旧バラバラ画像] ' : (x.reason === 'unused_pack' ? '[旧シナリオZIP] ' : '[未使用] ');
-        return '・' + label + ((x.meta && x.meta.name) || x.name.slice(0, 24));
-      }).join('\n');
+      const fmtMB = b => (b / (1024 * 1024)).toFixed(2);
+      const mbStr = fmtMB(totalBytes);
+      const samples = [...uniqueItems.values()]
+        .sort((a, b) => (b.size || 0) - (a.size || 0))
+        .slice(0, 8)
+        .map(x => {
+          const label = x.reason === 'legacy_migrated'
+            ? '[旧単体ファイル] '
+            : (x.reason === 'unused_pack'
+              ? '[削除済シナリオZIP] '
+              : (x.reason === 'out_of_scope_pack' ? '[未準備・範囲外ZIP] ' : '[未使用] '));
+          const szTxt = x.size >= 1024 * 1024 ? ` (${fmtMB(x.size)} MB)` : (x.size > 0 ? ` (${Math.max(1, Math.round(x.size / 1024))} KB)` : '');
+          return '・' + label + ((x.meta && x.meta.name) || x.name.slice(0, 24)) + szTxt;
+        }).join('\n');
 
       const summaryLines = [];
-      if (legacyCount > 0) summaryLines.push(`・ZIPパック移行済みの旧バラバラ画像：${legacyCount} 件`);
-      if (unusedCount > 0) summaryLines.push(`・どこからも使われていない旧ファイル：${unusedCount} 件`);
-      if (unusedPackCount > 0) summaryLines.push(`・削除済みシナリオのZIPパック：${unusedPackCount} 件`);
+      if (outOfScopePackCount > 0) summaryLines.push(`・現在の範囲外（未準備シナリオ）のZIPパック：${outOfScopePackCount} 件（約 ${fmtMB(outOfScopePackBytes)} MB）`);
+      if (unusedPackCount > 0) summaryLines.push(`・削除済みシナリオのZIPパック：${unusedPackCount} 件（約 ${fmtMB(unusedPackBytes)} MB）`);
+      if (legacyCount > 0) summaryLines.push(`・ZIPパック移行済みの旧単体ファイル（64桁ハッシュ）：${legacyCount} 件（約 ${fmtMB(legacyBytes)} MB）`);
+      if (unusedCount > 0) summaryLines.push(`・どこからも使われていない旧単体ファイル：${unusedCount} 件（約 ${fmtMB(unusedBytes)} MB）`);
 
-      const ok = typeof appConfirm === 'function'
-        ? await appConfirm(
-            `クラウド上の整理対象データが見つかりました。\n\n` +
-            `${summaryLines.join('\n')}\n・合計件数：${uniqueItems.size} 件（約 ${mbStr} MB）\n\n` +
-            `【対象例】\n${samples}${uniqueItems.size > 8 ? `\n…ほか ${uniqueItems.size - 8} 件` : ''}\n\n` +
-            `これらを一括削除して整理しますか？（Googleドライブはゴミ箱へ移動します）`,
-            { title: '🧹 クラウド上の未使用データを整理', okText: `${uniqueItems.size}件を整理する`, cancelText: 'キャンセル', danger: true }
-          )
-        : true;
-      if (!ok) return;
+      const safetyNote = outOfScopePackCount > 0
+        ? '※ ローカルPC内の元ファイル・シナリオ本文・ブロック・秘匿HO・表紙サムネイルは一切消えません。必要になったシナリオは部屋作成または「☁️ クラウド保管」ONでいつでも再同期されます。'
+        : '※ ローカルPC内の元ファイルやシナリオ本文・表紙サムネイルは一切消えません。';
+
+      const confirmCleanupChoice = await new Promise(resolve => {
+        const ov = document.createElement('div');
+        ov.className = 'app-dialog-overlay';
+        ov.setAttribute('role', 'dialog');
+        ov.setAttribute('aria-modal', 'true');
+        const hasGdriveDel = gdriveDeleteList.length > 0;
+        ov.innerHTML = `
+          <div class="app-dialog" style="width:min(580px, 94vw); max-height:88vh; overflow-y:auto;">
+            <div class="app-dialog-title">🧹 クラウド上の未使用・対象外データを整理</div>
+            <div class="cloud-sub-note" style="margin-bottom:8px;">クラウド上の整理対象データが見つかりました。</div>
+            <div class="storage-compact-opts" style="margin-bottom:10px;">
+              ${summaryLines.map(l => `<div style="margin-bottom:3px;">${escapeHTML(l)}</div>`).join('')}
+              <div style="margin-top:6px; font-weight:700;">・合計：${uniqueItems.size} 件（約 ${escapeHTML(mbStr)} MB 削減見込み）</div>
+            </div>
+            <div style="font-size:0.78rem; font-weight:700; margin-bottom:4px;">【容量が大きい対象例】</div>
+            <pre class="gdrive-cleanup-samples">${escapeHTML(samples)}${uniqueItems.size > 8 ? `\n…ほか ${uniqueItems.size - 8} 件` : ''}</pre>
+            <div class="cloud-sub-note" style="margin:8px 0 10px;">${escapeHTML(safetyNote)}</div>
+            ${hasGdriveDel ? `
+              <div class="storage-compact-opts" style="margin-bottom:10px;">
+                <label class="cloud-chk-row">
+                  <input type="checkbox" data-cln-perm="1">
+                  <span><b>Googleドライブから完全に削除して即座に空き容量を増やす（ゴミ箱を経由しない）</b><br><small class="cloud-sub-note">OFF（既定・安全）：Googleドライブのゴミ箱へ移動します（Googleドライブのゴミ箱を空にすると即座に使用容量が減ります）。<br>ON：DELETE APIで完全削除し、ゴミ箱に残さず即座にドライブ容量を空けます（復元不可）。</small></span>
+                </label>
+              </div>
+            ` : ''}
+            <div class="app-dialog-actions">
+              <button type="button" class="app-dialog-btn" data-cln-cancel="1">キャンセル</button>
+              <button type="button" class="app-dialog-btn danger" data-cln-ok="1">${uniqueItems.size}件（約${escapeHTML(mbStr)}MB）を整理する</button>
+            </div>
+          </div>
+        `;
+        const finish = val => { ov.remove(); resolve(val); };
+        ov.addEventListener('click', e => {
+          if (e.target === ov || e.target.closest('[data-cln-cancel]')) return finish({ ok: false });
+          if (e.target.closest('[data-cln-ok]')) {
+            const permEl = ov.querySelector('[data-cln-perm]');
+            return finish({ ok: true, permanentDelete: !!(permEl && permEl.checked) });
+          }
+        });
+        document.body.appendChild(ov);
+      });
+      if (!confirmCleanupChoice || !confirmCleanupChoice.ok) return { canceled: true };
+      const usePermanentDelete = !!confirmCleanupChoice.permanentDelete;
 
       let deletedCount = 0;
+      let permanentDeletedCount = 0;
+      let trashedCount = 0;
       const DRIVE_TRASH_CONCURRENCY = 8;
       for (let i = 0; i < gdriveDeleteList.length; i += DRIVE_TRASH_CONCURRENCY) {
         const chunk = gdriveDeleteList.slice(i, i + DRIVE_TRASH_CONCURRENCY);
         await Promise.all(chunk.map(async item => {
           try {
-            await trashDriveFile(item.id);
+            if (usePermanentDelete) {
+              const dr = await deleteDriveFile(item.id, { fallbackToTrash: true });
+              if (dr && dr.trashed) trashedCount++;
+              else permanentDeletedCount++;
+            } else {
+              await trashDriveFile(item.id);
+              trashedCount++;
+            }
             if (gdriveAssetSet) gdriveAssetSet.delete(item.key);
             deletedCount++;
-          } catch (e) { console.warn('[CloudSync] trash drive item failed:', item.name, e); }
+          } catch (e) { console.warn('[CloudSync] delete/trash drive item failed:', item.name, e); }
         }));
       }
       for (const item of folderDeleteList) {
@@ -6090,14 +8387,718 @@
       uniqueItems.forEach(item => {
         if (item.reason === 'unused' && item.sha) {
           delete remoteManifest[item.sha];
-        } else if (item.reason === 'unused_pack') {
+        } else if (item.reason === 'unused_pack' || item.reason === 'out_of_scope_pack') {
           for (const [pk, pm] of Object.entries(packManifest)) {
-            if (pm && pm.packName === item.name) delete packManifest[pk];
+            if (pm && pm.packName === item.name) {
+              delete packManifest[pk];
+              extractedPackCache.delete(pk);
+            }
+          }
+          if (item.reason === 'out_of_scope_pack' && item.scenarioId && Array.isArray(scenarioAssets[item.scenarioId])) {
+            const thumbsOnly = scenarioAssets[item.scenarioId].filter(ent => ent && ent.isThumb);
+            if (thumbsOnly.length) scenarioAssets[item.scenarioId] = thumbsOnly;
+            else delete scenarioAssets[item.scenarioId];
           }
         }
       });
-      await syncMetadataToTargets(targets, computeCommonAssetUsage());
-      if (typeof toast === 'function') toast(`🧹 クラウド上の不要データ ${uniqueItems.size}件（約 ${mbStr} MB）を整理しました`);
+      manifestDirty = true;
+      await purgeUploadQueue();
+      await syncMetadataToTargets(targets, computeCommonAssetUsage(fullState));
+      if (typeof toast === 'function') {
+        if (usePermanentDelete && trashedCount === 0 && permanentDeletedCount > 0) {
+          toast(`🧹 クラウド上の不要データ ${uniqueItems.size}件（約 ${mbStr} MB）を完全削除してドライブ容量を解放しました`);
+        } else if (trashedCount > 0) {
+          toast(`🧹 クラウド上の不要データ ${uniqueItems.size}件（約 ${mbStr} MB）をゴミ箱へ移動しました。Googleドライブのゴミ箱を空にすると即座に使用容量が減ります`);
+        } else {
+          toast(`🧹 クラウド上の不要データ ${uniqueItems.size}件（約 ${mbStr} MB）を整理しました`);
+        }
+      }
+      return { ok: true, deletedCount, permanentDeletedCount, trashedCount, freedBytes: totalBytes };
+    }
+
+    // ---- 📊 ローカル（_TRPG_Data）容量診断・一括圧縮スリム化モーダル ----
+    function _collectLocalStorageContext() {
+      const scenarios = (typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios : [];
+      const liveScenarioIds = [];
+      const keepProjectKeys = [];
+      const pinnedCloudShas = new Set();
+
+      scenarios.forEach(sc => {
+        if (!sc || sc.id == null) return;
+        const sid = String(sc.id);
+        liveScenarioIds.push(sid);
+        keepProjectKeys.push(sid);
+        if (Array.isArray(sc.ccfRooms)) {
+          sc.ccfRooms.forEach(r => { if (r && r.id) keepProjectKeys.push(String(r.id)); });
+        }
+        const pinned = !!(sc.pinnedOffline || isScenarioPinned(sid));
+        if (pinned) {
+          const list = scenarioAssets[sid];
+          if (Array.isArray(list)) {
+            list.forEach(ent => { if (ent && ent.sha256) pinnedCloudShas.add(String(ent.sha256).toLowerCase()); });
+          }
+          const inv = collectScenarioAssetInventory(sc);
+          inv.cloudAssets.forEach(ca => { if (ca && ca.sha256) pinnedCloudShas.add(String(ca.sha256).toLowerCase()); });
+          inv.imgHashes.forEach(h => {
+            const r = refToSha['@img:' + h];
+            if (r && r.fullSha) pinnedCloudShas.add(String(r.fullSha).toLowerCase());
+          });
+        }
+      });
+      if (typeof appState !== 'undefined' && Array.isArray(appState.unlinkedCcfRooms)) {
+        appState.unlinkedCcfRooms.forEach(r => { if (r && r.id) keepProjectKeys.push(String(r.id)); });
+      }
+      if (typeof appState !== 'undefined' && Array.isArray(appState.imageAssets)) {
+        appState.imageAssets.forEach(a => {
+          if (!a || !a.cloudAlwaysCarry) return;
+          const src = a.dataUrl || a.ref || a.path || '';
+          const hit = src ? refToSha[src] : null;
+          if (hit && hit.fullSha) pinnedCloudShas.add(String(hit.fullSha).toLowerCase());
+        });
+      }
+      cloudUploadQueue.forEach(q => {
+        if (q && Array.isArray(q.items)) {
+          q.items.forEach(it => { if (it && it.sha256) pinnedCloudShas.add(String(it.sha256).toLowerCase()); });
+        }
+      });
+      return {
+        liveScenarioIds,
+        keepProjectKeys,
+        pinnedCloudShas: [...pinnedCloudShas]
+      };
+    }
+
+    async function openLocalStorageCompactModal() {
+      const ipc = getElectronIpc();
+      if (!IS_ELECTRON || !ipc) {
+        if (typeof toast === 'function') toast('ℹ️ ローカルフォルダ（_TRPG_Data）の容量診断・一括圧縮はPCアプリ（Electron版）で利用できます');
+        return;
+      }
+      const fmtSize = b => {
+        const n = Number(b) || 0;
+        if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+        if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+        if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+        return `${n} B`;
+      };
+
+      const ov = document.createElement('div');
+      ov.className = 'app-dialog-overlay';
+      ov.setAttribute('role', 'dialog');
+      ov.setAttribute('aria-modal', 'true');
+      ov.innerHTML = `
+        <div class="app-dialog storage-compact-dialog" style="width:min(620px, 95vw); max-height:88vh; overflow-y:auto;">
+          <div class="app-dialog-title">📊 ローカルデータ（_TRPG_Data）の容量診断・一括スリム化</div>
+          <div class="storage-compact-body">
+            <div class="cloud-sub-note" style="padding:18px 0; text-align:center;">🔍 _TRPG_Data 内の容量を集計しています…</div>
+          </div>
+          <div class="app-dialog-actions">
+            <button type="button" class="app-dialog-btn" data-ls-close="1">閉じる</button>
+          </div>
+        </div>
+      `;
+      const close = () => ov.remove();
+      document.body.appendChild(ov);
+
+      const renderStats = (st, resultMsg) => {
+        const body = ov.querySelector('.storage-compact-body');
+        if (!body) return;
+        if (!st || !st.ok) {
+          body.innerHTML = `<div class="cloud-sub-note" style="color:var(--dc-red);">❌ 容量の集計に失敗しました：${escapeHTML((st && st.message) || '不明なエラー')}</div>`;
+          return;
+        }
+        const bk = st.backups || {};
+        const sc = st.scenarios || {};
+        const cp = st.ccfoliaProjects || {};
+        const cc = st.cloudCache || {};
+        const lg = st.legacyMigration || {};
+        const ot = st.other || {};
+
+        body.innerHTML = `
+          ${resultMsg ? `<div class="storage-compact-banner">${escapeHTML(resultMsg)}</div>` : ''}
+          <div class="storage-compact-summary">
+            <div><span class="storage-compact-label">現在の合計容量</span><strong class="storage-compact-total">${escapeHTML(fmtSize(st.totalBytes))}</strong></div>
+            <div><span class="storage-compact-label">スリム化による削減見込み</span><strong class="storage-compact-reclaim">約 ${escapeHTML(fmtSize(st.estimatedReclaimableBytes))}</strong></div>
+          </div>
+          <div class="storage-stats-list">
+            <div class="storage-stats-row">
+              <div><b>📦 ローカル3世代バックアップ</b><div class="cloud-sub-note">圧縮済み(.json.gz): ${bk.gzCount || 0}件 (${escapeHTML(fmtSize(bk.gzBytes))}) ／ 旧非圧縮(.json): ${bk.legacyCount || 0}件 (${escapeHTML(fmtSize(bk.legacyBytes))})</div></div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(bk.totalBytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div><b>📖 シナリオ個別詳細（scenarios/）</b><div class="cloud-sub-note">未圧縮(.json): ${sc.uncompressedCount || 0}件 (${escapeHTML(fmtSize(sc.uncompressedBytes))}) ／ GZIP済(.json.gz): ${sc.compressedCount || 0}件 (${escapeHTML(fmtSize(sc.compressedBytes))})</div></div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(sc.totalBytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div><b>🎲 ココフォリア部屋JSON（ccfolia/projects/）</b><div class="cloud-sub-note">全 ${cp.totalCount || 0}件 ／ うち孤立ファイル: ${cp.orphanCount || 0}件 (${escapeHTML(fmtSize(cp.orphanBytes))})</div></div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(cp.totalBytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div><b>☁️ クラウドキャッシュ（cloud_cache/）</b><div class="cloud-sub-note">全 ${cc.totalCount || 0}件 ／ 未ピン留め解放可能: ${cc.releasableCount || 0}件 (${escapeHTML(fmtSize(cc.releasableBytes))})</div></div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(cc.totalBytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div><b>🕰️ 旧移行残骸（autosave_state / backup_before_split_v2）</b><div class="cloud-sub-note">${lg.totalCount ? (lg.safeToDelete ? `2層移行完了済み・安全に削除可能（${lg.totalCount}件）` : '移行完了未確認のため削除対象外') : '残骸はありません'}</div></div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(lg.totalBytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div><b>🗂️ インデックス・その他データ（削除対象外）</b><div class="cloud-sub-note">index_state.json (${escapeHTML(fmtSize(ot.indexStateBytes))})・画像・ローカル資料など</div></div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(ot.totalBytes))}</span>
+            </div>
+          </div>
+
+          <div class="storage-compact-opts">
+            <div style="font-weight:700; margin-bottom:6px;">実行するスリム化項目（元シナリオデータ・秘匿HO・部屋データは1バイトも欠損しません）</div>
+            <label class="cloud-chk-row"><input type="checkbox" data-ls-opt="compactScenarios" checked><span>未圧縮のシナリオ詳細（.json）をGZIP形式（.json.gz）へ一括圧縮する</span></label>
+            <label class="cloud-chk-row"><input type="checkbox" data-ls-opt="refreshGzBackup" checked><span>ローカル3世代バックアップをGZIP圧縮（docTexts除外）へ更新し、旧非圧縮バックアップを削除する</span></label>
+            <label class="cloud-chk-row"><input type="checkbox" data-ls-opt="cleanLegacyMigration"${lg.safeToDelete ? ' checked' : ' disabled'}><span>移行済みの旧ファイル（autosave_state.json / backup_before_split_v2.json）を削除する</span></label>
+            <label class="cloud-chk-row"><input type="checkbox" data-ls-opt="cleanOrphanProjects" checked><span>削除済みシナリオに紐づく孤立した部屋JSON（ccfolia/projects/）を削除する</span></label>
+            <label class="cloud-chk-row"><input type="checkbox" data-ls-opt="cleanUnpinnedCloudCache" checked><span>未ピン留めシナリオの一時クラウドキャッシュ（cloud_cache/）を整理する</span></label>
+          </div>
+          <div class="storage-compact-run-bar">
+            <button type="button" class="btn btn-sm" data-ls-act="run-compact">🗜️ 一括圧縮・スリム化を実行</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-ls-act="refresh">🔄 再計測</button>
+          </div>
+        `;
+      };
+
+      const loadStats = async (resultMsg) => {
+        const ctx = _collectLocalStorageContext();
+        const st = await ipc.invoke('taku:get-local-storage-stats', ctx);
+        renderStats(st, resultMsg || '');
+      };
+
+      ov.addEventListener('click', async e => {
+        if (e.target === ov || e.target.closest('[data-ls-close]')) return close();
+        const actBtn = e.target.closest('[data-ls-act]');
+        if (!actBtn) return;
+        const act = actBtn.dataset.lsAct;
+        if (act === 'refresh') {
+          actBtn.disabled = true;
+          await loadStats('');
+          return;
+        }
+        if (act === 'run-compact') {
+          const getOpt = k => {
+            const el = ov.querySelector(`[data-ls-opt="${k}"]`);
+            return !!(el && !el.disabled && el.checked);
+          };
+          const optCompactSc = getOpt('compactScenarios');
+          const optRefreshBk = getOpt('refreshGzBackup');
+          const optCleanLeg = getOpt('cleanLegacyMigration');
+          const optCleanOrphan = getOpt('cleanOrphanProjects');
+          const optCleanCache = getOpt('cleanUnpinnedCloudCache');
+          if (!optCompactSc && !optRefreshBk && !optCleanLeg && !optCleanOrphan && !optCleanCache) {
+            if (typeof toast === 'function') toast('⚠️ 実行する項目を1つ以上選択してください');
+            return;
+          }
+          actBtn.disabled = true;
+          actBtn.textContent = '🗜️ 圧縮・スリム化を実行中…';
+          try {
+            if (optRefreshBk) {
+              await rotateDiskBackups(true);
+            }
+            const ctx = _collectLocalStorageContext();
+            const res = await ipc.invoke('taku:compact-local-storage', {
+              ...ctx,
+              compactScenarios: optCompactSc,
+              cleanLegacyBackups: optRefreshBk,
+              cleanLegacyMigration: optCleanLeg,
+              cleanOrphanProjects: optCleanOrphan,
+              cleanUnpinnedCloudCache: optCleanCache
+            });
+            await loadLocalCacheInventory();
+            if (!res || !res.ok) {
+              if (typeof toast === 'function') toast('❌ スリム化に失敗しました: ' + ((res && res.message) || ''));
+              await loadStats('');
+              return;
+            }
+            const msg = `✅ スリム化完了：${fmtSize(res.beforeTotalBytes)} → ${fmtSize(res.afterTotalBytes)}（${fmtSize(res.freedBytes)} 削減 ／ 詳細圧縮 ${res.compactedScenariosCount}件・旧残骸 ${res.deletedLegacyCount}件・旧BK ${res.deletedBackupCount}件・孤立部屋 ${res.deletedOrphanProjectsCount}件・キャッシュ ${res.deletedCloudCacheCount}件）`;
+            renderStats(res.statsAfter, msg);
+            if (typeof toast === 'function') toast(`✅ ローカル容量を ${fmtSize(res.freedBytes)} 削減しました（現在 ${fmtSize(res.afterTotalBytes)}）`);
+          } catch (err) {
+            console.error('[LocalCompact] error:', err);
+            if (typeof toast === 'function') toast('❌ スリム化中にエラーが発生しました: ' + (err && err.message || err));
+            await loadStats('');
+          }
+        }
+      });
+
+      await loadStats('');
+    }
+
+    // ---- 📊 Googleドライブ（卓倉庫_クラウド同期）容量内訳診断・スリム化モーダル ----
+    async function openGDriveStorageDiagModal() {
+      const csInit = getSettings();
+      if (!isFileDirectOpen() && csInit.syncGDriveAssets !== false && (currentAuthUser || gdriveEmail) && (!isTokenUsable() || gdriveNeedsReauth)) {
+        const tokRes = await ensureValidGDriveToken({ interactive: true, skipSilent: true, force: true });
+        if (!tokRes || !tokRes.ok || !isTokenUsable()) {
+          if (typeof toast === 'function') toast('❌ Googleドライブ認証に失敗しました。ログイン状態を確認してください');
+          return;
+        }
+      }
+      const targetsInit = await getActiveTargets(true);
+      if (!targetsInit.gdrive) {
+        if (typeof toast === 'function') toast('⚠️ Googleドライブ連携を有効にし、Googleアカウントでログインしてから実行してください');
+        return;
+      }
+
+      const fmtSize = b => {
+        const n = Number(b) || 0;
+        if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+        if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+        if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+        return `${n} B`;
+      };
+
+      const ov = document.createElement('div');
+      ov.className = 'app-dialog-overlay';
+      ov.setAttribute('role', 'dialog');
+      ov.setAttribute('aria-modal', 'true');
+      ov.innerHTML = `
+        <div class="app-dialog gdrive-diag-dialog" style="width:min(700px, 95vw); max-height:90vh; overflow-y:auto;">
+          <div class="app-dialog-title">📊 Googleドライブ（卓倉庫_クラウド同期）の容量内訳・スリム化</div>
+          <div class="gdrive-diag-body">
+            <div class="cloud-sub-note" style="padding:18px 0; text-align:center;">🔍 Googleドライブ（meta / backups / assets / exports）の容量を実測集計しています…</div>
+          </div>
+          <div class="app-dialog-actions">
+            <button type="button" class="app-dialog-btn" data-gd-close="1">閉じる</button>
+          </div>
+        </div>
+      `;
+      const close = () => ov.remove();
+      document.body.appendChild(ov);
+
+      let lastDiagData = null;
+
+      const fetchAndAnalyze = async () => {
+        const fIds = await ensureDriveFolders(false);
+        const [metaMap, backupsMap, assetsMap, exportsMap, fullState] = await Promise.all([
+          listDriveFolderFiles(fIds.meta),
+          listDriveFolderFiles(fIds.backups),
+          listDriveFolderFiles(fIds.assets),
+          listDriveFolderFiles(fIds.exports),
+          buildFullExportState()
+        ]);
+        gdriveMetaSet = metaMap;
+        gdriveAssetSet = assetsMap;
+
+        const cs = getSettings();
+        const packNameToSc = new Map();
+        const eligiblePackNames = new Set();
+        (fullState.scenarios || []).forEach(sc => {
+          if (!sc || !sc.id) return;
+          const pn = getPackFileName('scenario', sc.id);
+          packNameToSc.set(pn, sc);
+          if (isScenarioAssetsEligible(sc, cs)) eligiblePackNames.add(pn);
+        });
+
+        const sumMap = m => {
+          let bytes = 0, count = 0;
+          for (const f of m.values()) { bytes += Number(f && f.size) || 0; count++; }
+          return { bytes, count };
+        };
+
+        const metaStats = sumMap(metaMap);
+        const backupsStats = sumMap(backupsMap);
+        const exportsStats = sumMap(exportsMap);
+
+        let zipBytes = 0, zipCount = 0;
+        let looseBytes = 0, looseCount = 0;
+        let inScopeBytes = 0, inScopeCount = 0;
+        let outOfScopeBytes = 0, outOfScopeCount = 0;
+        let deletedScBytes = 0, deletedScCount = 0;
+        let commonPackBytes = 0, commonPackCount = 0;
+        const scenarioPacks = [];
+
+        for (const [name, f] of assetsMap.entries()) {
+          const sz = Number(f && f.size) || 0;
+          if (/\.zip$/i.test(name)) {
+            zipBytes += sz;
+            zipCount++;
+            if (/^scenario_.+\.zip$/i.test(name)) {
+              const sc = packNameToSc.get(name) || null;
+              let status = 'deleted';
+              if (sc) {
+                status = (cs.uploadScope === 'all' || eligiblePackNames.has(name)) ? 'in_scope' : 'out_of_scope';
+              }
+              if (status === 'in_scope') { inScopeBytes += sz; inScopeCount++; }
+              else if (status === 'out_of_scope') { outOfScopeBytes += sz; outOfScopeCount++; }
+              else { deletedScBytes += sz; deletedScCount++; }
+              scenarioPacks.push({
+                id: f.id,
+                name,
+                size: sz,
+                modifiedTime: f.modifiedTime || '',
+                scenarioId: sc ? String(sc.id) : String((f.appProperties && f.appProperties.scenarioId) || ''),
+                title: sc ? (sc.title || name) : name,
+                status
+              });
+            } else {
+              commonPackBytes += sz;
+              commonPackCount++;
+            }
+          } else {
+            looseBytes += sz;
+            looseCount++;
+          }
+        }
+
+        scenarioPacks.sort((a, b) => b.size - a.size);
+        const totalBytes = metaStats.bytes + backupsStats.bytes + zipBytes + looseBytes + exportsStats.bytes;
+        const reclaimableBytes = outOfScopeBytes + deletedScBytes + looseBytes;
+
+        return {
+          totalBytes,
+          reclaimableBytes,
+          meta: metaStats,
+          backups: backupsStats,
+          exports: exportsStats,
+          assetsZip: { bytes: zipBytes, count: zipCount, inScopeBytes, inScopeCount, outOfScopeBytes, outOfScopeCount, deletedScBytes, deletedScCount, commonPackBytes, commonPackCount },
+          assetsLoose: { bytes: looseBytes, count: looseCount },
+          topPacks: scenarioPacks.slice(0, 15),
+          totalScenarioPackCount: scenarioPacks.length,
+          cs
+        };
+      };
+
+      const renderDiag = (d, bannerMsg) => {
+        const body = ov.querySelector('.gdrive-diag-body');
+        if (!body) return;
+        const scopeLabel = d.cs.uploadScope === 'all' ? '全シナリオ対象' : '容量節約（部屋作成済・指定のみ）';
+        const imgProf = getImageCompressProfile(getImageCompressMode(d.cs));
+        const topHtml = d.topPacks.length
+          ? d.topPacks.map((p, i) => {
+              const badgeHtml = p.status === 'in_scope'
+                ? '<span class="gdrive-scope-badge in-scope">✅ 対象範囲内</span>'
+                : (p.status === 'out_of_scope'
+                  ? '<span class="gdrive-scope-badge out-of-scope">⚠️ 対象外（未準備）</span>'
+                  : '<span class="gdrive-scope-badge deleted">🗑️ 削除済みシナリオ</span>');
+              return `
+                <div class="gdrive-top-row">
+                  <div class="gdrive-top-rank">#${i + 1}</div>
+                  <div class="gdrive-top-info">
+                    <div class="gdrive-top-title" title="${escapeHTML(p.title)} (${escapeHTML(p.name)})">${escapeHTML(p.title)}</div>
+                    <div class="gdrive-top-meta">${badgeHtml} <span class="cloud-sub-note">${escapeHTML(p.name)}</span></div>
+                  </div>
+                  <div class="gdrive-top-right">
+                    <span class="storage-stats-size">${escapeHTML(fmtSize(p.size))}</span>
+                    <button type="button" class="btn btn-secondary btn-xs btn-danger" data-gd-del-id="${escapeHTML(p.id)}" data-gd-del-name="${escapeHTML(p.name)}" data-gd-del-scid="${escapeHTML(p.scenarioId)}" data-gd-del-title="${escapeHTML(p.title)}">🗑️ ドライブから削除</button>
+                  </div>
+                </div>
+              `;
+            }).join('')
+          : '<div class="cloud-sub-note" style="padding:10px 0;">assets/ 内にシナリオZIPパックはありません。</div>';
+
+        body.innerHTML = `
+          ${bannerMsg ? `<div class="storage-compact-banner">${escapeHTML(bannerMsg)}</div>` : ''}
+          <div class="storage-compact-summary">
+            <div><span class="storage-compact-label">卓倉庫_クラウド同期 合計容量</span><strong class="storage-compact-total">${escapeHTML(fmtSize(d.totalBytes))}</strong></div>
+            <div><span class="storage-compact-label">整理で今すぐ削減見込み（対象外・削除済・旧単体）</span><strong class="storage-compact-reclaim">約 ${escapeHTML(fmtSize(d.reclaimableBytes))}</strong></div>
+          </div>
+
+          <div class="storage-stats-list">
+            <div class="storage-stats-row">
+              <div>
+                <b>📦 assets/ シナリオ＆共通ZIPパック</b>
+                <div class="cloud-sub-note">計 ${d.assetsZip.count}件（範囲内: ${d.assetsZip.inScopeCount}件 ${escapeHTML(fmtSize(d.assetsZip.inScopeBytes))} ／ 対象外: ${d.assetsZip.outOfScopeCount}件 ${escapeHTML(fmtSize(d.assetsZip.outOfScopeBytes))} ／ 削除済: ${d.assetsZip.deletedScCount}件 ${escapeHTML(fmtSize(d.assetsZip.deletedScBytes))}${d.assetsZip.commonPackCount ? ` ／ 共通: ${escapeHTML(fmtSize(d.assetsZip.commonPackBytes))}` : ''}）</div>
+              </div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(d.assetsZip.bytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div>
+                <b>🧩 assets/ 旧単体ファイル（64桁ハッシュ等）</b>
+                <div class="cloud-sub-note">${d.assetsLoose.count ? `${d.assetsLoose.count}件（ZIP移行後の旧ファイルや未使用ファイル）` : '旧単体ファイルはありません'}</div>
+              </div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(d.assetsLoose.bytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div>
+                <b>⏪ backups/（3世代クラウドバックアップ）</b>
+                <div class="cloud-sub-note">${d.backups.count}件</div>
+              </div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(d.backups.bytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div>
+                <b>🗂️ meta/（状態メタ・マニフェスト・表紙サムネパック）</b>
+                <div class="cloud-sub-note">${d.meta.count}件</div>
+              </div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(d.meta.bytes))}</span>
+            </div>
+            <div class="storage-stats-row">
+              <div>
+                <b>📤 exports/（直接書き出しZIP・進行資料）</b>
+                <div class="cloud-sub-note">${d.exports.count}件</div>
+              </div>
+              <span class="storage-stats-size">${escapeHTML(fmtSize(d.exports.bytes))}</span>
+            </div>
+          </div>
+
+          <div class="gdrive-top-section">
+            <div class="gdrive-top-head">
+              <b>🏆 容量が大きいシナリオZIPパック TOP ${Math.min(15, d.topPacks.length)}（全 ${d.totalScenarioPackCount}件）</b>
+              <span class="cloud-sub-note">現在範囲：${escapeHTML(scopeLabel)}</span>
+            </div>
+            <div class="cloud-sub-note" style="margin-bottom:8px;">※ ここでの削除は Googleドライブ上のZIPパックのみを削除します。ローカルPCの元データ・シナリオ本文・ブロック・秘匿HO・表紙サムネイルは一切消えません。</div>
+            <div class="gdrive-top-list">${topHtml}</div>
+          </div>
+
+          <div class="storage-compact-opts" style="margin-top:10px;">
+            <div class="cloud-sub-note">現在の圧縮・除外設定：<b>${escapeHTML(imgProf.label)}</b> ／ PDF本体除外: <b>${d.cs.excludePdfFromCloudPack ? 'ON' : 'OFF'}</b> ／ 音声除外: <b>${d.cs.excludeAudioFromCloudPack ? 'ON' : 'OFF'}</b> ／ サイズ上限除外: <b>${Number(d.cs.excludeLargePdfOverMB) > 0 ? Number(d.cs.excludeLargePdfOverMB) + 'MB超' : '制限なし'}</b></div>
+          </div>
+
+          <div class="storage-compact-run-bar">
+            <button type="button" class="btn btn-sm" data-gd-act="cleanup-unused">🧹 対象外・未使用を一括整理</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-gd-act="recompress">🗜️ 最新設定で全対象パックをクリーン再圧縮</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-gd-act="refresh">🔄 再計測</button>
+          </div>
+        `;
+      };
+
+      const loadDiag = async (bannerMsg) => {
+        const body = ov.querySelector('.gdrive-diag-body');
+        if (body && !lastDiagData) {
+          body.innerHTML = '<div class="cloud-sub-note" style="padding:18px 0; text-align:center;">🔍 Googleドライブ（meta / backups / assets / exports）の容量を実測集計しています…</div>';
+        }
+        try {
+          lastDiagData = await fetchAndAnalyze();
+          renderDiag(lastDiagData, bannerMsg || '');
+        } catch (err) {
+          if (err && err.name === 'DriveAuthError') {
+            const refRes = await ensureValidGDriveToken({ interactive: true, skipSilent: true, force: true });
+            if (refRes && refRes.ok) {
+              lastDiagData = await fetchAndAnalyze();
+              renderDiag(lastDiagData, bannerMsg || '');
+              return;
+            }
+          }
+          console.error('[CloudSync] openGDriveStorageDiagModal error:', err);
+          if (body) {
+            body.innerHTML = `<div class="cloud-sub-note" style="color:var(--dc-red); padding:12px 0;">❌ Googleドライブの容量集計に失敗しました：${escapeHTML((err && err.message) || String(err))}</div>`;
+          }
+        }
+      };
+
+      ov.addEventListener('click', async e => {
+        if (e.target === ov || e.target.closest('[data-gd-close]')) return close();
+
+        const delBtn = e.target.closest('[data-gd-del-id]');
+        if (delBtn) {
+          const fid = delBtn.dataset.gdDelId;
+          const fname = delBtn.dataset.gdDelName || '';
+          const scId = delBtn.dataset.gdDelScid || '';
+          const title = delBtn.dataset.gdDelTitle || fname;
+          const choice = typeof appChoice === 'function'
+            ? await appChoice(
+                `「${title}」（${fname}）をGoogleドライブから削除しますか？\n\n※ ローカルPC内の元データ・シナリオ本文・ブロック・秘匿HO・表紙サムネイルは一切消えません。`,
+                [
+                  { label: '🗑️ 完全削除（即座にドライブ容量を空ける）', value: 'permanent', kind: 'danger' },
+                  { label: '🚮 ゴミ箱へ移動（安全）', value: 'trash', kind: 'primary' },
+                  { label: 'キャンセル', value: null }
+                ],
+                { title: 'Googleドライブのシナリオパック削除' }
+              )
+            : (await appConfirm(`「${title}」をGoogleドライブから削除しますか？（ローカルPCの元データは一切消えません）`, { okText: '削除', danger: true }) ? 'trash' : null);
+          if (!choice) return;
+          delBtn.disabled = true;
+          delBtn.textContent = '削除中…';
+          try {
+            let wasTrashed = false;
+            if (choice === 'permanent') {
+              const dr = await deleteDriveFile(fid, { fallbackToTrash: true });
+              wasTrashed = !!(dr && dr.trashed);
+            } else {
+              await trashDriveFile(fid);
+              wasTrashed = true;
+            }
+            if (gdriveAssetSet) gdriveAssetSet.delete(fname);
+            for (const [pk, pm] of Object.entries(packManifest)) {
+              if (pm && pm.packName === fname) {
+                delete packManifest[pk];
+                extractedPackCache.delete(pk);
+              }
+            }
+            if (scId && Array.isArray(scenarioAssets[scId])) {
+              const thumbsOnly = scenarioAssets[scId].filter(ent => ent && ent.isThumb);
+              if (thumbsOnly.length) scenarioAssets[scId] = thumbsOnly;
+              else delete scenarioAssets[scId];
+            }
+            cloudUploadQueue = cloudUploadQueue.filter(q => !(q && q.packName === fname));
+            await savePersistedQueue();
+            manifestDirty = true;
+            const curTargets = await getActiveTargets(false);
+            if (curTargets.gdrive || curTargets.folder) {
+              await syncMetadataToTargets(curTargets, computeCommonAssetUsage(), { reuseMetaSet: true });
+            } else {
+              await saveManifestCache();
+            }
+            const msg = wasTrashed
+              ? `✅ 「${title}」をGoogleドライブのゴミ箱へ移動しました（ゴミ箱を空にすると即座に使用容量が減ります）`
+              : `✅ 「${title}」をGoogleドライブから完全削除しました（ローカルPCのデータは無傷です）`;
+            if (typeof toast === 'function') toast(msg);
+            await loadDiag(msg);
+          } catch (delErr) {
+            console.error('[CloudSync] individual drive pack delete failed:', delErr);
+            if (typeof toast === 'function') toast('❌ 削除に失敗しました: ' + (delErr && delErr.message || delErr));
+            delBtn.disabled = false;
+            delBtn.textContent = '🗑️ ドライブから削除';
+          }
+          return;
+        }
+
+        const actBtn = e.target.closest('[data-gd-act]');
+        if (!actBtn) return;
+        const act = actBtn.dataset.gdAct;
+        if (act === 'refresh') {
+          actBtn.disabled = true;
+          await loadDiag('');
+        } else if (act === 'cleanup-unused') {
+          actBtn.disabled = true;
+          try {
+            const res = await cleanupUnusedCloudAssets();
+            await loadDiag(res && res.ok ? '✅ 未使用・対象外データの一括整理が完了しました（最新容量を再計測済み）' : '');
+          } finally {
+            actBtn.disabled = false;
+          }
+        } else if (act === 'recompress') {
+          actBtn.disabled = true;
+          try {
+            const res = await recompressCloudPacks();
+            await loadDiag(res && res.ok ? '✅ クリーン再圧縮が完了しました（最新容量を再計測済み）' : '');
+          } finally {
+            actBtn.disabled = false;
+          }
+        }
+      });
+
+      await loadDiag('');
+    }
+
+    // ---- 🗜️ クラウド既存パックの再圧縮・最適化 ----
+    async function recompressCloudPacks() {
+      if (manualSyncRunning) {
+        if (typeof toast === 'function') toast('ℹ️ すでにクラウド同期が実行中です。完了後にもう一度お試しください');
+        return;
+      }
+      const cs = getSettings();
+      if (!isFileDirectOpen() && cs.syncGDriveAssets !== false && (currentAuthUser || gdriveEmail) && (!isTokenUsable() || gdriveNeedsReauth)) {
+        const tokRes = await ensureValidGDriveToken({ interactive: true, skipSilent: true, force: true });
+        if (!tokRes || !tokRes.ok || !isTokenUsable()) {
+          if (typeof toast === 'function') toast('❌ Googleドライブ認証に失敗しました');
+          return;
+        }
+      }
+      const targets = await getActiveTargets(true);
+      if (!targets.gdrive && !targets.folder) {
+        if (typeof toast === 'function') toast('⚠️ Googleドライブまたは同期フォルダに接続してから実行してください');
+        return;
+      }
+      const imgProf = getImageCompressProfile(getImageCompressMode(cs));
+      const scopePolicy = cs.uploadScope === 'all' ? '全シナリオ（丸ごとバックアップ）' : '部屋作成済み・常時保持/クラウド保管ONのみ（容量節約）';
+      const zipPolicy = cs.excludeRawDistributionZip !== false ? '除外する（推奨）' : '含める';
+      const pdfOnlyPolicy = cs.excludePdfFromCloudPack ? '除外する（抽出済み本文のみ同期）' : '含める';
+      const audioOnlyPolicy = cs.excludeAudioFromCloudPack ? '除外する' : '含める';
+      const pdfLimitPolicy = Number(cs.excludeLargePdfOverMB) > 0 ? `${Number(cs.excludeLargePdfOverMB)}MB超のPDF/音声を除外` : '制限なし';
+
+      const ok = typeof appConfirm === 'function'
+        ? await appConfirm(
+            `現在の設定で、クラウド上の対象シナリオ・共通ライブラリの素材パックを再圧縮・クリーン差し替えします。\n\n` +
+            `【適用される設定】\n` +
+            `・画像圧縮モード：${imgProf.label}\n` +
+            `・アップロード範囲：${scopePolicy}\n` +
+            `・頒布元の巨大ZIP（.zip）：${zipPolicy}\n` +
+            `・PDF本体：${pdfOnlyPolicy}\n` +
+            `・音声・BGM：${audioOnlyPolicy}\n` +
+            `・サイズ上限による除外：${pdfLimitPolicy}\n\n` +
+            `※ Googleドライブは旧履歴（リビジョン）による容量残存を防ぐため、新ZIPを作成後に旧ZIPを完全削除する「クリーン差し替え」を実行します。\n` +
+            `※ ローカルPC内の元画像・PDF・ZIPファイルは一切変更されません。\n` +
+            `※ 範囲外の古いパックも整理したい場合は、完了後に「🧹 クラウド上の未使用データを整理」も実行してください。\n\n` +
+            `クリーン再圧縮・最適化を開始しますか？`,
+            { title: '🗜️ クラウド上の既存データをクリーン再圧縮・最適化', okText: 'クリーン再圧縮を実行', cancelText: 'キャンセル' }
+          )
+        : true;
+      if (!ok) return;
+
+      manualSyncRunning = true;
+      updateHeaderBadges();
+      try {
+        if (typeof toast === 'function') toast('🗜️ クラウド上の素材パックを最新設定でクリーン再圧縮しています…');
+        await pullManifestAndMeta({ silent: true });
+
+        // 変更前のサイズを集計
+        const prevSizeByPack = new Map();
+        if (targets.gdrive) {
+          const fIds = await ensureDriveFolders();
+          gdriveAssetSet = await listDriveFolderFiles(fIds.assets);
+          for (const [name, f] of gdriveAssetSet) {
+            if (/\.zip$/i.test(name)) prevSizeByPack.set(name, Number(f.size) || 0);
+          }
+        }
+        if (targets.folder) {
+          const fList = await listFolderSyncFiles(targets.folder, 'assets');
+          fList.forEach(f => {
+            if (f && /\.zip$/i.test(f.name) && !prevSizeByPack.has(f.name)) {
+              prevSizeByPack.set(f.name, Number(f.size) || 0);
+            }
+          });
+        }
+
+        const res = await prepareAndEnqueueSync({
+          interactive: true,
+          manual: true,
+          forceVerify: false,
+          forceRescan: true,
+          forceRepack: true,
+          cleanReplace: true,
+          skipAutoDrain: true,
+          skipFinalMetaSync: true,
+          reason: 'recompress_cloud_packs'
+        });
+
+        const queuedPacks = cloudUploadQueue.filter(q => q && q.packType !== 'thumbs').map(q => ({ packKey: q.packKey, packName: q.packName }));
+        let beforeBytes = 0;
+        queuedPacks.forEach(p => {
+          beforeBytes += prevSizeByPack.get(p.packName) || Number(packManifest[p.packKey] && packManifest[p.packKey].totalSize) || 0;
+        });
+
+        if (cloudUploadQueue.length > 0) {
+          await drainQueue(null, { interactive: true, manual: true, priority: true, cleanReplace: true, skipFinalMetaSync: true });
+        }
+        const finalTargets = await getActiveTargets(true);
+        if (finalTargets.gdrive || finalTargets.folder) {
+          await syncMetadataToTargets(finalTargets, computeCommonAssetUsage(), {
+            forceBackup: false,
+            allowNoOpSkip: false,
+            hadUploads: queuedPacks.length > 0,
+            reuseMetaSet: true
+          });
+        }
+
+        let afterBytes = 0;
+        queuedPacks.forEach(p => {
+          afterBytes += Number(packManifest[p.packKey] && packManifest[p.packKey].totalSize) || 0;
+        });
+        const fmtMB = b => (b / (1024 * 1024)).toFixed(1);
+        if (queuedPacks.length > 0) {
+          const diff = beforeBytes - afterBytes;
+          const diffText = diff > 0 ? `（約 ${fmtMB(diff)} MB 削減）` : '';
+          if (typeof toast === 'function') {
+            toast(`✅ クラウドパック ${queuedPacks.length}件のクリーン再圧縮・最適化が完了しました（約 ${fmtMB(beforeBytes)} MB → ${fmtMB(afterBytes)} MB${diffText}）`);
+          }
+        } else {
+          if (typeof toast === 'function') toast('✅ 対象となるクラウドパックはすべて最新設定で最適化済みです');
+        }
+        return { ok: true, count: queuedPacks.length, beforeBytes, afterBytes };
+      } catch (e) {
+        console.error('[CloudSync] recompressCloudPacks error:', e);
+        if (typeof toast === 'function') toast('❌ クラウド再圧縮中にエラーが発生しました: ' + (e && e.message || e));
+      } finally {
+        manualSyncRunning = false;
+        updateHeaderBadges();
+        renderSettingsUI();
+        notifySyncIdleIfReady();
+      }
     }
 
     // ---- ⏪ クラウド3世代バックアップ一覧・復元モーダル ----
@@ -6360,14 +9361,60 @@
 
           <div class="cloud-mode-box">
             <div class="cloud-mode-head"><span>📦 クラウドの容量節約・アップロード範囲</span></div>
-            <div class="cloud-sub-note">同じ素材の重複保存を自動で防ぎ、データを軽量化してクラウドの空き容量を節約します。</div>
-            <label class="cloud-chk-row">
-              <input type="checkbox" data-cloud-cfg="compressImagesWebp"${cs.compressImagesWebp !== false ? ' checked' : ''}>
-              <span>画像（立ち絵・背景など）を画質を保ったまま軽量化してクラウドへ保存する</span>
-            </label>
+            <div class="cloud-sub-note">同じ素材の重複保存を自動で防ぎ、画質を保ちつつドライブの使用容量を大幅に節約します。</div>
+            ${(() => {
+              const curImgMode = getImageCompressMode(cs);
+              const curPdfLim = Number(cs.excludeLargePdfOverMB) > 0 ? Math.round(Number(cs.excludeLargePdfOverMB)) : 0;
+              const pdfLimOptions = [
+                { v: 5, l: '5MBを超えるPDF・音声を除外' },
+                { v: 10, l: '10MBを超えるPDF・音声を除外' },
+                { v: 20, l: '20MBを超えるPDF・音声を除外（既定）' },
+                { v: 0, l: '制限なし（サイズ上限による除外を行わない）' }
+              ];
+              if (curPdfLim > 0 && !pdfLimOptions.some(o => o.v === curPdfLim)) {
+                pdfLimOptions.splice(3, 0, { v: curPdfLim, l: `${curPdfLim}MBを超えるPDF・音声を除外` });
+              }
+              const eligSnap = computeEligibleScenarioSummarySync(cs);
+              const eligTxt = eligSnap.pending > 0 ? `計測中… / ${eligSnap.total} 件` : `${eligSnap.eligible} / ${eligSnap.total} 件`;
+              return `
+                <div class="cloud-select-block">
+                  <label class="cloud-select-label" for="cloudImgCompressModeSel">🖼️ 画像（立ち絵・背景など）のクラウド圧縮モード</label>
+                  <select id="cloudImgCompressModeSel" class="form-select" data-cloud-cfg="imageCompressMode" style="width:100%;max-width:520px;">
+                    <option value="high_orig"${curImgMode === 'high_orig' ? ' selected' : ''}>画質そのまま軽量化（おすすめ・原寸100%維持 / WebP品質92% / 透過維持）</option>
+                    <option value="compact"${curImgMode === 'compact' ? ' selected' : ''}>超省容量（長辺1600px上限 / WebP品質82% / 透過維持）</option>
+                    <option value="none"${curImgMode === 'none' ? ' selected' : ''}>無劣化オリジナル（一切変換せず元ファイルをそのまま保存）</option>
+                  </select>
+                  <div class="cloud-sub-note">「画質そのまま軽量化」は解像度を一切落とさず透過も完全維持したまま重いPNGを約1/4〜1/8に圧縮します（変換後の方が大きくなる場合は元バイナリをそのまま採用）。</div>
+                </div>
+                <label class="cloud-chk-row">
+                  <input type="checkbox" data-cloud-cfg="excludeRawDistributionZip"${cs.excludeRawDistributionZip !== false ? ' checked' : ''}>
+                  <span><b>頒布元の巨大ZIPファイル（.zip）はクラウドの素材パックに含めない</b><br><small class="cloud-sub-note">展開済み素材・部屋データのみ同期し、二重保存によるドライブ容量圧迫を防ぎます。</small></span>
+                </label>
+                <label class="cloud-chk-row">
+                  <input type="checkbox" data-cloud-cfg="excludePdfFromCloudPack"${cs.excludePdfFromCloudPack ? ' checked' : ''}>
+                  <span><b>PDF本体をクラウド素材パックから除外する</b><br><small class="cloud-sub-note">抽出済み本文テキストは引き続き同期・容量を大幅に削減（ローカルPCの元PDFはそのまま残ります）。</small></span>
+                </label>
+                <label class="cloud-chk-row">
+                  <input type="checkbox" data-cloud-cfg="excludeAudioFromCloudPack"${cs.excludeAudioFromCloudPack ? ' checked' : ''}>
+                  <span><b>音声・BGM（WAV/MP3等）をクラウド素材パックから除外する</b><br><small class="cloud-sub-note">容量の大きい音源ファイルを除外し、画像や部屋データのみ軽く同期します（ローカルPCの元音源はそのまま残ります）。</small></span>
+                </label>
+                <div class="cloud-select-block">
+                  <label class="cloud-select-label" for="cloudExcludeLargePdfSel">📏 指定サイズ超のPDF・音声ファイルの自動除外</label>
+                  <select id="cloudExcludeLargePdfSel" class="form-select" data-cloud-cfg="excludeLargePdfOverMB" style="width:100%;max-width:420px;">
+                    ${pdfLimOptions.map(o => `<option value="${o.v}"${curPdfLim === o.v ? ' selected' : ''}>${escapeHTML(o.l)}</option>`).join('')}
+                  </select>
+                  <div class="cloud-sub-note">上の個別除外がOFFの場合でも、ここで選んだMBを超える巨大PDF/音声を自動除外します（ローカルPCの元ファイルと抽出済み本文は維持されます）。</div>
+                </div>
+                <div class="cloud-scope-summary-pill">
+                  <span>📦 クラウド素材パック対象シナリオ：</span>
+                  <strong id="cloudEligibleScopeCount">${escapeHTML(eligTxt)}</strong>
+                  <span class="cloud-sub-note">${cs.uploadScope === 'all' ? '（全シナリオ対象）' : '（部屋作成済み・📌常時保持・☁️クラウド保管ONの合計）'}</span>
+                </div>
+              `;
+            })()}
             <label class="cloud-radio-row">
               <input type="radio" name="${scopeGroup}" value="edited_only" data-cloud-cfg="uploadScope"${cs.uploadScope !== 'all' ? ' checked' : ''}>
-              <span><b>編集・部屋作成したシナリオの素材のみクラウドへ保存する（容量節約・おすすめ）</b><br><small class="cloud-sub-note">すべてのシナリオ一覧と表紙画像は同期しつつ、容量の大きいPDFや立ち絵・BGMは「詳細編集やココフォリア準備を行ったシナリオ」と「個別にクラウド保管をONにしたシナリオ」だけをアップロードします。</small></span>
+              <span><b>部屋作成したシナリオ・指定シナリオの素材のみクラウドへ保存する（容量節約・おすすめ）</b><br><small class="cloud-sub-note">すべてのシナリオ情報・ブロック・秘匿HO・表紙サムネイルは常に同期しつつ、重いPDF・立ち絵・BGMは「ココフォリア部屋を実際に作成・編集済みのシナリオ」または「📌常時保持／☁️クラウド保管をONにしたシナリオ」だけをアップロードします。</small></span>
             </label>
             <label class="cloud-radio-row">
               <input type="radio" name="${scopeGroup}" value="all" data-cloud-cfg="uploadScope"${cs.uploadScope === 'all' ? ' checked' : ''}>
@@ -6412,13 +9459,30 @@
           <div class="cloud-mode-box">
             <div class="cloud-mode-head"><span>🛠️ データの整理・バックアップからの復元</span></div>
             <div class="cloud-action-list">
+              ${IS_ELECTRON ? `
+              <div class="cloud-action-item">
+                <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="local-storage-compact" title="_TRPG_Data内の容量内訳を確認し、シナリオ詳細のGZIP圧縮や旧移行残骸・非圧縮バックアップの一括スリム化を行います">📊 ローカル（_TRPG_Data）の容量を確認・一括圧縮スリム化</button>
+                <div class="cloud-sub-note">バックアップ・シナリオ詳細・部屋JSON・クラウドキャッシュ・旧移行ファイルの内訳をMB単位で確認し、1クリックでGZIP圧縮＆不要残骸削除を実行します。</div>
+              </div>` : ''}
+              <div class="cloud-action-item">
+                <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="gdrive-storage-diag" title="Googleドライブ内の卓倉庫_クラウド同期（meta/・backups/・assets/・exports/）の実測容量内訳と大容量シナリオパックTOP 15を確認し、個別削除・一括整理・クリーン再圧縮を行います">📊 Googleドライブ（卓倉庫_クラウド同期）の容量内訳を確認・スリム化</button>
+                <div class="cloud-sub-note">Googleドライブ上のフォルダ別使用容量と容量が大きいシナリオZIPパック TOP 15 を実測集計し、個別削除・対象外一括整理・クリーン再圧縮を行えます（ローカルPCのデータは消えません）。</div>
+              </div>
               <div class="cloud-action-item">
                 <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="release-all-cache" title="クラウド上の元データは残したまま、この端末に一時保存されているPDFや画像を整理して動作を軽くします">💨 この端末の一時データを整理（空き容量を確保）</button>
                 <div class="cloud-sub-note">クラウド上の元データは残したまま、この端末に一時保存されているPDFや画像を整理して動作を軽くします（「常時保持」にしたシナリオは消えません）。</div>
               </div>
               <div class="cloud-action-item">
-                <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="cleanup-unused" title="削除済みシナリオの不要データや、ZIPパック移行後に不要となった旧バラバラ画像ファイルを検出して整理します">🧹 クラウド上の未使用データを整理</button>
-                <div class="cloud-sub-note">削除済みシナリオの不要データや、ZIPパック移行後に不要となった assets/ 直下の旧バラバラ画像ファイルを検出して整理します。</div>
+                <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="cleanup-unused" title="削除済みシナリオ・範囲外の未準備シナリオのZIPパックや、ZIP移行後に残った旧単体ファイルを一括整理します">🧹 クラウド上の未使用データを整理</button>
+                <div class="cloud-sub-note">削除済みシナリオや容量節約範囲外の未準備シナリオのZIPパック、ZIPパック移行後に残った assets/ 直下の旧単体ファイル（64桁ハッシュ）を検出して一括整理します（ゴミ箱移動／完全削除を選択可能・ローカルPCの元データは消えません）。</div>
+              </div>
+              <div class="cloud-action-item">
+                <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="recompress-cloud-packs" title="現在の画像圧縮モード（画質そのままWebP等）やPDF・音声・ZIP除外設定でクラウド上の対象パックをクリーン差し替えし、旧リビジョン残存を防ぎつつドライブ容量を削減します">🗜️ クラウド上の既存データを最新設定で再圧縮・最適化</button>
+                <div class="cloud-sub-note">現在の画像圧縮モード・PDF/音声/ZIP除外設定で対象パックを作り直し、新規作成＋旧ファイル完全削除の「クリーン差し替え」で旧履歴を残さずGoogleドライブ容量を削減します。</div>
+              </div>
+              <div class="cloud-action-item">
+                <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="rebuild-highres-thumbs" title="ローカルの元画像から全シナリオの表紙・ホバーサムネイルを高画質（短辺640px保証・高精細補間WebP）で再生成し、一覧とクラウド同期を更新します">🖼️ シナリオ表紙サムネイルを高画質で再生成</button>
+                <div class="cloud-sub-note">縦長トレーラーなどでぼやけた古いサムネイルを、端末内の元画像から高画質WebP（短辺640px保証）で作り直します。</div>
               </div>
               <div class="cloud-action-item">
                 <button type="button" class="btn btn-secondary btn-sm" data-cloud-act="reset-upload-queue" title="送信待ちになっている未送信の同期キューをすべてキャンセルして空にします">🧹 未送信の同期キューをリセット${cloudUploadQueue.length ? `（現在 ${cloudUploadQueue.length}件）` : ''}</button>
@@ -6446,9 +9510,17 @@
             updateSettings({ webAssetSyncMode: el.value });
             scheduleSync('settings_changed');
             if (el.value === 'auto_all') void startBackgroundWebAssetSync({ manual: false });
+          } else if (k === 'imageCompressMode') {
+            const m = (el.value === 'compact' || el.value === 'none') ? el.value : 'high_orig';
+            updateSettings({ imageCompressMode: m, compressImagesWebp: m !== 'none' });
+            scheduleSync('settings_changed');
           } else if (k === 'uploadScope') {
             updateSettings({ uploadScope: el.value === 'all' ? 'all' : 'edited_only' });
             void purgeUploadQueue().then(() => scheduleSync('settings_changed'));
+          } else if (k === 'excludeLargePdfOverMB') {
+            const mbVal = el.tagName === 'SELECT' ? (Number(el.value) || 0) : (el.checked ? 20 : 0);
+            updateSettings({ excludeLargePdfOverMB: mbVal });
+            scheduleSync('settings_changed');
           } else {
             updateSettings({ [k]: !!el.checked });
             scheduleSync('settings_changed');
@@ -6488,10 +9560,48 @@
           await pickSyncFolder();
         } else if (act === 'clear-folder') {
           await clearSyncFolder();
+        } else if (act === 'local-storage-compact') {
+          await openLocalStorageCompactModal();
+        } else if (act === 'gdrive-storage-diag') {
+          await openGDriveStorageDiagModal();
         } else if (act === 'release-all-cache') {
           await releaseAllUnpinnedLocalCache();
         } else if (act === 'cleanup-unused') {
           await cleanupUnusedCloudAssets();
+        } else if (act === 'recompress-cloud-packs') {
+          await recompressCloudPacks();
+        } else if (act === 'rebuild-highres-thumbs') {
+          if (typeof window.rebuildHighResThumbsAsync !== 'function') {
+            if (typeof toast === 'function') toast('⚠️ サムネイル再生成機能が利用できません');
+            return;
+          }
+          const origLabel = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = '🖼️ 再生成中… (0%)';
+          try {
+            const res = await window.rebuildHighResThumbsAsync({
+              force: true,
+              silent: false,
+              onProgress: (done, total) => {
+                if (!btn.isConnected) return;
+                const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 100;
+                btn.textContent = `🖼️ 再生成中… (${done}/${total}・${pct}%)`;
+              }
+            });
+            invalidateThumbFingerprintCache();
+            if (res && res.updated > 0) scheduleSync('rebuild_thumbs');
+            if (typeof toast === 'function') {
+              toast(`✅ 高画質サムネイルを再生成しました（${(res && res.updated) || 0}件更新 / 全${(res && res.total) || 0}件）`);
+            }
+          } catch (err) {
+            console.error('[CloudSync] rebuild-highres-thumbs error', err);
+            if (typeof toast === 'function') toast('❌ サムネイル再生成エラー: ' + (err && err.message ? err.message : err));
+          } finally {
+            if (btn.isConnected) {
+              btn.disabled = false;
+              btn.textContent = origLabel;
+            }
+          }
         } else if (act === 'reset-upload-queue') {
           await resetUploadQueue();
         } else if (act === 'restore-backup') {
@@ -6510,6 +9620,10 @@
       if (!host) return;
       wireCloudPanel(host);
       host.innerHTML = buildCloudSettingsHtml();
+      const sm = document.getElementById('settingsModal');
+      if (!sm || sm.classList.contains('open') || (sm.style.display && sm.style.display !== 'none')) {
+        void refreshEligibleScenarioCountAsync();
+      }
     }
 
     async function pickSyncFolder() {
@@ -6733,6 +9847,9 @@
       releaseScenarioLocalCache,
       releaseAllUnpinnedLocalCache,
       cleanupUnusedCloudAssets,
+      openLocalStorageCompactModal,
+      openGDriveStorageDiagModal,
+      recompressCloudPacks,
       listCloudBackups,
       openCloudBackupRestoreModal,
       uploadExportFile,
@@ -6768,14 +9885,20 @@
       },
       onRoomSaved: (scenarioKey) => {
         if (scenarioKey && scenarioKey !== '_default' && typeof appState !== 'undefined') {
+          preparedRoomCache.delete(String(scenarioKey));
           const sc = (appState.scenarios || []).find(s => String(s.id) === String(scenarioKey));
           if (sc) {
-            sc.detailEdited = true;
-            syncScenarioAssetCatalog(sc);
-            scheduleAutoWebSync(sc.id);
+            if (suppressDetailEditedCount === 0) sc.detailEdited = true;
+            if (sc._detailHydrated !== false) {
+              syncScenarioAssetCatalog(sc);
+              if (typeof computeScenarioUsedAssetIds === 'function') {
+                sc.usedAssetIds = computeScenarioUsedAssetIds(sc);
+              }
+            }
+            if (saveBatchDepth === 0) scheduleAutoWebSync(sc.id);
           }
         }
-        scheduleSync('room_saved');
+        if (saveBatchDepth === 0) scheduleSync('room_saved');
       },
       scheduleSync,
       syncNow: syncNowForce,
@@ -6784,6 +9907,7 @@
       fetchMissingImageBlob,
       purgeUploadQueue,
       resetUploadQueue,
+      invalidateThumbFingerprintCache,
       isSyncing: isSyncActive,
       isSyncActive,
       onSyncIdle,

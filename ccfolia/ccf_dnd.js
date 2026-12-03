@@ -412,12 +412,16 @@
   }
 
   const CHILD_SCENARIO_FILE_RE = /\.(?:pdf|txt|docx?|md|markdown|html?|zip)$/i;
+  function isIgnoredFsName(name) {
+    const s = String(name || '');
+    return !s || s.startsWith('.') || s === '__MACOSX' || s === 'node_modules' || s === '_TRPG_Data' || s === 'desktop.ini' || s === 'Thumbs.db';
+  }
   function dirHasScenarioFiles(subDirPath, d = 0) {
     if (d > 2) return false;
     let list;
     try { list = fs.readdirSync(subDirPath, { withFileTypes: true }); } catch (_) { return false; }
     for (const ent of list) {
-      if (ent.name.startsWith('.') || ent.name === '__MACOSX' || ent.name === 'node_modules' || ent.name === '_TRPG_Data') continue;
+      if (isIgnoredFsName(ent.name)) continue;
       if (isOldVersionName(ent.name)) continue;
       if (ent.isFile() && CHILD_SCENARIO_FILE_RE.test(ent.name)) return true;
       if (ent.isDirectory() && dirHasScenarioFiles(path.join(subDirPath, ent.name), d + 1)) return true;
@@ -441,7 +445,7 @@
       try { raw = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
       const rawEntries = [];
       for (const d of raw) {
-        if (d.name.startsWith('.') || d.name === '__MACOSX' || d.name === 'node_modules' || d.name === '_TRPG_Data' || d.name === 'desktop.ini' || d.name === 'Thumbs.db') continue;
+        if (isIgnoredFsName(d.name)) continue;
         if (isOldVersionName(d.name)) continue;
         const full = path.join(dir, d.name);
         let isDir = false, isFile = false, mtime = 0;
@@ -735,7 +739,7 @@
   // ---------- シナリオ名のクレンジング／比較用の正規化（実体は CCFModel と共有＋拡張クレンジング） ----------
   const applyExtraTitleCleanse = s => (typeof window !== 'undefined' && typeof window.cleanseScenarioTitleExtras === 'function')
     ? window.cleanseScenarioTitleExtras(s)
-    : String(s == null ? '' : s).normalize('NFKC').trim();
+    : String(s == null ? '' : s).trim();
   if (M && !M._patchedCleanseV2) {
     M._patchedCleanseV2 = true;
     const origExtract = typeof M.extractTitleAndSystem === 'function' ? M.extractTitleAndSystem.bind(M) : null;
@@ -767,7 +771,7 @@
   }
   const extractTitleAndSystem = (raw, parentName) => (M && M.extractTitleAndSystem)
     ? M.extractTitleAndSystem(raw, parentName)
-    : { title: applyExtraTitleCleanse(String(raw == null ? '' : raw).normalize('NFKC').replace(/\.(pdf|zip)$/i, '').trim()), system: '' };
+    : { title: applyExtraTitleCleanse(String(raw == null ? '' : raw).replace(/\.(pdf|zip)$/i, '').trim()), system: '' };
   const cleanseTitle = (raw, parentName) => extractTitleAndSystem(raw, parentName).title;
   const normalizeForMatch = raw => (typeof window !== 'undefined' && typeof window.getScenarioDedupKey === 'function')
     ? window.getScenarioDedupKey(raw)
@@ -796,7 +800,7 @@
     let title = parsedTitle.title || base, refs = [], trailerCand = null, truncated = false, mainPdf = '', analysis = null;
     const detectedMeta = {
       system: it.inheritedSystem || parsedTitle.system || '',
-      playerCount: it.inheritedPlayerCount || '',
+      playerCount: it.inheritedPlayerCount || parsedTitle.playerCount || '',
       lostRate: it.inheritedLostRate || '',
       tags: Array.isArray(it.inheritedTags) ? it.inheritedTags.slice() : []
     };
@@ -983,7 +987,7 @@
     const parsedTitle = extractTitleAndSystem(baseName, '');
     const detectedMeta = {
       system: (opts && opts.inheritedSystem) || parsedTitle.system || '',
-      playerCount: (opts && opts.inheritedPlayerCount) || '',
+      playerCount: (opts && opts.inheritedPlayerCount) || parsedTitle.playerCount || '',
       lostRate: (opts && opts.inheritedLostRate) || '',
       tags: Array.isArray(opts && opts.inheritedTags) ? opts.inheritedTags.slice() : []
     };
@@ -1407,6 +1411,6 @@
     });
   }
   function init() { wireZone(document.getElementById('databaseTab'), 'home'); wireZone(document.getElementById('ccfTab'), 'ccf'); }
-  CCF.dnd = { handlePaths, handleBrowserDrop, handleBrowserFiles, handleBrowserEntries, scanFolder, discoverScenarioEntries, findOrCreateScenario, typeOf, guessPdfTitle, pickTrailer, trailerRank, isNpcPortraitCandidate, extractTitleAndSystem, cleanseTitle, normalizeForMatch, findExisting, inspectZipsForScenario, setTrailerImage, isCategoryFolderName, isAssetSubdirName, isPureGenericAssetDir, inferFolderMeta, mergeInheritedMeta, classifyContainerEnhanced, applyInheritedMeta, upsertScenarioDocs, isDocAssetName, stripAssetExt, isOldVersionName, filterLatestVersionEntries, parseVersionMeta };
+  CCF.dnd = { handlePaths, handleBrowserDrop, handleBrowserFiles, handleBrowserEntries, scanFolder, discoverScenarioEntries, findOrCreateScenario, typeOf, guessPdfTitle, pickTrailer, trailerRank, isNpcPortraitCandidate, extractTitleAndSystem, cleanseTitle, normalizeForMatch, findExisting, inspectZipsForScenario, setTrailerImage, isCategoryFolderName, isAssetSubdirName, isPureGenericAssetDir, inferFolderMeta, mergeInheritedMeta, classifyContainerEnhanced, applyInheritedMeta, upsertScenarioDocs, isDocAssetName, stripAssetExt, isOldVersionName, filterLatestVersionEntries, parseVersionMeta, isIgnoredFsName, CHILD_SCENARIO_FILE_RE };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();

@@ -13,9 +13,29 @@ const HANDLERS = {
   },
   /* switchTab('historyTab', event) */ "switchTab-historyTab-event": function (event) { switchTab('historyTab', event)
   },
-  /* loadScenarioFromDB(this.value) */ "loadScenarioFromDB-this-value": function (event) { loadScenarioFromDB(this.value)
+  /* loadScenarioFromDB(this.value) */ "loadScenarioFromDB-this-value": async function (event) {
+    const val = this.value;
+    if (val !== "" && typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) {
+      const k = String(val);
+      let idx = appState.scenarios.findIndex(s => s && String(s.id) === k);
+      if (idx < 0 && /^\d+$/.test(k)) idx = Number(k);
+      const sc = appState.scenarios[idx];
+      if (sc && sc.id && sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+        try { await window.ensureScenarioHydrated(sc.id); } catch (_) { }
+      }
+    }
+    loadScenarioFromDB(val);
   },
-  /* saveCurrentToDB() */ "saveCurrentToDB": function (event) { saveCurrentToDB()
+  /* saveCurrentToDB() */ "saveCurrentToDB": async function (event) {
+    const sid = (typeof currentScenarioId !== 'undefined' && currentScenarioId) ? currentScenarioId : null;
+    if (sid && typeof window.ensureScenarioHydrated === 'function') {
+      try { await window.ensureScenarioHydrated(sid); } catch (_) { }
+    }
+    if (window.AppHistory && typeof window.AppHistory.checkpoint === 'function') {
+      window.AppHistory.checkpoint('シナリオ保存', sid ? { scenarioId: sid } : undefined);
+    }
+    if (sid && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sid);
+    return saveCurrentToDB();
   },
   /* handlePost(event) */ "handlePost-event": function (event) { handlePost(event)
   },
@@ -59,7 +79,18 @@ const HANDLERS = {
   },
   /* closeEditScenarioModal() */ "closeEditScenarioModal": function (event) { closeEditScenarioModal()
   },
-  /* handleEditScenarioSubmit(event) */ "handleEditScenarioSubmit-event": function (event) { handleEditScenarioSubmit(event)
+  /* handleEditScenarioSubmit(event) */ "handleEditScenarioSubmit-event": async function (event) {
+    if (event && event.preventDefault) event.preventDefault();
+    const ei = document.getElementById('editIndex');
+    const sc = (ei && ei.value !== "" && typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) ? appState.scenarios[ei.value] : null;
+    if (sc && sc.id && sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+      try { await window.ensureScenarioHydrated(sc.id); } catch (_) { }
+    }
+    if (window.AppHistory && typeof window.AppHistory.checkpoint === 'function') {
+      window.AppHistory.checkpoint('シナリオ編集', (sc && sc.id) ? { scenarioId: sc.id } : undefined);
+    }
+    if (sc && sc.id && typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
+    handleEditScenarioSubmit(event);
   },
   /* document.getElementById('eFileInput').click() */ "document-getElementById-eFileInput-click": function (event) { const el = document.getElementById('eFileInput'); if (el) el.click();
   },
@@ -75,7 +106,9 @@ const HANDLERS = {
   },
   /* closeAddScenarioModal() */ "closeAddScenarioModal": function (event) { closeAddScenarioModal()
   },
-  /* handleManualAddScenario(event) */ "handleManualAddScenario-event": function (event) { handleManualAddScenario(event)
+  /* handleManualAddScenario(event) */ "handleManualAddScenario-event": function (event) {
+    if (window.AppHistory && typeof window.AppHistory.checkpoint === 'function') window.AppHistory.checkpoint('シナリオ追加');
+    handleManualAddScenario(event);
   },
   /* document.getElementById('mFileInput').click() */ "document-getElementById-mFileInput-click": function (event) { const el = document.getElementById('mFileInput'); if (el) el.click();
   },
@@ -117,10 +150,10 @@ const HANDLERS = {
   }
 };
 Object.assign(HANDLERS, {
-  'ch-rename': function () { const c = appState.channels[Number(this.dataset.ci)]; if (!c) return; renameChannel(Number(this.dataset.ci), this.value); const nm = this.closest('.ch-acc') && this.closest('.ch-acc').querySelector('.ch-acc-name'); if (nm) nm.textContent = this.value || '（名称未設定）'; saveState(true); },
-  'ch-webhook': function () { const c = appState.channels[Number(this.dataset.ci)]; if (!c) return; c.webhookUrl = this.value.trim(); saveState(true); },
-  'tag-name': function () { const c = appState.channels[Number(this.dataset.ci)], t = c && c.tags[Number(this.dataset.ti)]; if (!t) return; t.name = this.value; saveState(true); },
-  'tag-id': function () { const c = appState.channels[Number(this.dataset.ci)], t = c && c.tags[Number(this.dataset.ti)]; if (!t) return; t.id = this.value.trim(); saveState(true); },
+  'ch-rename': function () { const c = appState.channels[Number(this.dataset.ci)]; if (!c) return; renameChannel(Number(this.dataset.ci), this.value); const nm = this.closest('.ch-acc') && this.closest('.ch-acc').querySelector('.ch-acc-name'); if (nm) nm.textContent = this.value || '（名称未設定）'; saveState(true); if (window.AppHistory) window.AppHistory.autoRecord('チャンネル設定編集'); },
+  'ch-webhook': function () { const c = appState.channels[Number(this.dataset.ci)]; if (!c) return; c.webhookUrl = this.value.trim(); saveState(true); if (window.AppHistory) window.AppHistory.autoRecord('チャンネル設定編集'); },
+  'tag-name': function () { const c = appState.channels[Number(this.dataset.ci)], t = c && c.tags[Number(this.dataset.ti)]; if (!t) return; t.name = this.value; saveState(true); if (window.AppHistory) window.AppHistory.autoRecord('チャンネル設定編集'); },
+  'tag-id': function () { const c = appState.channels[Number(this.dataset.ci)], t = c && c.tags[Number(this.dataset.ti)]; if (!t) return; t.id = this.value.trim(); saveState(true); if (window.AppHistory) window.AppHistory.autoRecord('チャンネル設定編集'); },
   'tag-del': function () { deleteTagConfig(Number(this.dataset.ci), Number(this.dataset.ti)); },
   'tag-add': function () { addTagConfig(Number(this.dataset.ci)); },
   'ch-test': function () { testWebhook(Number(this.dataset.ci)); },

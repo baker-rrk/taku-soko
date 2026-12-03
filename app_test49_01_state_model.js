@@ -315,7 +315,7 @@ console.info('Discord forum tool', APP_VERSION);
       b.items = (Array.isArray(b.items) ? b.items : []).filter(i => i && typeof i === 'object').map(i => ({ keyName: _s(i.keyName), val: _s(i.val), ...(FLAT_FIELDS.includes(i.field) ? { field: i.field } : {}), ...(i.customId ? { customId: _s(i.customId) } : {}) }));
       b.freeText = _s(b.freeText);
     } else if (b.type === 'image') { b.previewUrl = _s(b.previewUrl); }
-    else if (b.type !== 'split') { b.val = _s(b.val); if (Array.isArray(b.subItems)) b.subItems = b.subItems.filter(o => o && typeof o === 'object').map(o => ({ title: _s(o.title), val: _s(o.val), style: o.style === 'bold' ? 'bold' : 'plain' })); }
+    else if (b.type !== 'split') { b.val = _s(b.val); if (Array.isArray(b.subItems)) b.subItems = typeof sanitizeSubItems === 'function' ? sanitizeSubItems(b.subItems) : b.subItems.filter(o => o && typeof o === 'object').map(o => ({ title: _s(o.title), val: _s(o.val), style: typeof normalizeSubStyle === 'function' ? normalizeSubStyle(o.style) : (o.style === 'bold' || o.style === 'bold_underline' || o.style === 'underline' ? o.style : ((o.style === 'normal' || o.style === 'plain' || o.style === 'default') ? 'normal' : 'underline')) })); }
     return b;
   }
   const sanitizeBlocks = arr => (Array.isArray(arr) ? arr : []).map(sanitizeBlock).filter(Boolean);
@@ -411,14 +411,255 @@ console.info('Discord forum tool', APP_VERSION);
   }
   window.cleanStaleBlobUrls = cleanStaleBlobUrls;
 
+  // ===== 2層データ分離（軽量インデックス ＋ シナリオ個別詳細）定義 =====
+  const SCENARIO_DETAIL_KEYS = [
+    'publicBlocks',
+    'fullBlockData',
+    'secretHOs',
+    'docTexts',
+    'ccfRooms',
+    'images',
+    'imageCategories',
+    'docs',
+    'localFiles',
+    'audioAssets',
+    'bookmarks'
+  ];
+  const SCENARIO_DETAIL_KEY_SET = new Set(SCENARIO_DETAIL_KEYS);
+  window.SCENARIO_DETAIL_KEYS = SCENARIO_DETAIL_KEYS;
+  window.SCENARIO_DETAIL_KEY_SET = SCENARIO_DETAIL_KEY_SET;
+
+  function isScenarioDetailHydrated(sc) {
+    return !!(sc && typeof sc === 'object' && sc._detailHydrated !== false);
+  }
+  function extractScenarioDetail(sc) {
+    const out = {};
+    if (!sc || typeof sc !== 'object') return out;
+    if (sc.id != null) out.id = String(sc.id);
+    for (let i = 0; i < SCENARIO_DETAIL_KEYS.length; i++) {
+      const k = SCENARIO_DETAIL_KEYS[i];
+      if (Object.prototype.hasOwnProperty.call(sc, k) && sc[k] !== undefined) {
+        out[k] = sc[k];
+      }
+    }
+    return out;
+  }
+  function stripScenarioDetailForIndex(sc) {
+    if (!sc || typeof sc !== 'object') return sc;
+    const out = {};
+    const keys = Object.keys(sc);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (k === '_detailHydrated' || SCENARIO_DETAIL_KEY_SET.has(k)) continue;
+      out[k] = sc[k];
+    }
+    return out;
+  }
+  function sanitizeScenarioDetailObject(detail) {
+    if (!detail || typeof detail !== 'object') return {};
+    const out = {};
+    if (Array.isArray(detail.secretHOs)) out.secretHOs = sanitizeHOs(detail.secretHOs);
+    const rawImgs = Array.isArray(detail.images) ? detail.images : [];
+    const imgPinMap = new Map(rawImgs.filter(a => a && a.id).map(a => [String(a.id), !!a.cloudAlwaysCarry]));
+    out.imageCategories = sanitizeCats(detail.imageCategories, DEFAULT_SCENARIO_CATS);
+    out.images = sanitizeAssets(detail.images, out.imageCategories);
+    out.images.forEach(a => { if (a && a.id && imgPinMap.get(String(a.id))) a.cloudAlwaysCarry = true; });
+    out.docs = sanitizeDocs(detail.docs);
+    if (Array.isArray(detail.fullBlockData)) out.fullBlockData = sanitizeBlocks(detail.fullBlockData);
+    if (Array.isArray(detail.publicBlocks)) out.publicBlocks = sanitizeBlocks(detail.publicBlocks);
+    if (Array.isArray(detail.docTexts)) {
+      out.docTexts = detail.docTexts;
+    } else if (detail.docTexts && typeof detail.docTexts === 'object' && detail.docTexts.__cloudBlob) {
+      out.docTexts = { __cloudBlob: _s(detail.docTexts.__cloudBlob) };
+    }
+    if (Array.isArray(detail.ccfRooms)) {
+      out.ccfRooms = detail.ccfRooms;
+    } else if (detail.ccfRooms && typeof detail.ccfRooms === 'object' && detail.ccfRooms.__cloudBlob) {
+      out.ccfRooms = { __cloudBlob: _s(detail.ccfRooms.__cloudBlob) };
+    }
+    if (Array.isArray(detail.localFiles)) out.localFiles = detail.localFiles;
+    if (Array.isArray(detail.audioAssets)) out.audioAssets = detail.audioAssets;
+    if (Array.isArray(detail.bookmarks)) out.bookmarks = detail.bookmarks;
+    return out;
+  }
+  function applyScenarioDetail(sc, detailObj) {
+    if (!sc || typeof sc !== 'object') return sc;
+    const clean = sanitizeScenarioDetailObject(detailObj || {});
+    for (let i = 0; i < SCENARIO_DETAIL_KEYS.length; i++) {
+      const k = SCENARIO_DETAIL_KEYS[i];
+      if (Object.prototype.hasOwnProperty.call(clean, k) && clean[k] !== undefined) {
+        sc[k] = clean[k];
+      }
+    }
+    if (Array.isArray(sc.ccfRooms) && !sc.ccfActiveRoomId && sc.ccfRooms[0] && sc.ccfRooms[0].id) {
+      sc.ccfActiveRoomId = sc.ccfRooms[0].id;
+    }
+    sc._detailHydrated = true;
+    return sc;
+  }
+  let _usedRefMapCache = null;
+  function getCommonAssetRefMap(commonAssets) {
+    const list = Array.isArray(commonAssets) ? commonAssets : (typeof appState !== 'undefined' && Array.isArray(appState.imageAssets) ? appState.imageAssets : []);
+    const libState = (typeof window !== 'undefined' && window.CCF && window.CCF.library && window.CCF.library.state) ? window.CCF.library.state : null;
+    const scanItems = (libState && libState.scan && Array.isArray(libState.scan.items)) ? libState.scan.items : null;
+    const webRefs = (libState && Array.isArray(libState.webRefs)) ? libState.webRefs : null;
+    const toRefFn = typeof urlToRef === 'function' ? urlToRef : (typeof window !== 'undefined' && typeof window.urlToRef === 'function' ? window.urlToRef : null);
+    const sig = `${list.length}|${scanItems ? scanItems.length : 0}|${webRefs ? webRefs.length : 0}`;
+    if (!commonAssets && _usedRefMapCache && _usedRefMapCache.list === list && _usedRefMapCache.sig === sig && (Date.now() - _usedRefMapCache.at < 2000)) {
+      return _usedRefMapCache.byRef;
+    }
+    const byRef = new Map();
+    const normP = p => String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').trim().toLowerCase();
+    const addKey = (k, cid) => {
+      if (!k || !cid) return;
+      let s = byRef.get(k);
+      if (!s) { s = new Set(); byRef.set(k, s); }
+      s.add(cid);
+    };
+    const indexItem = (a, cid) => {
+      if (!a || typeof a !== 'object' || !cid) return;
+      const refs = [a.id, a.uid, a.dataUrl, a.thumbRef, a.path, a.rel, a.ref, a.name, a.origName];
+      for (let j = 0; j < refs.length; j++) {
+        const rv = refs[j];
+        if (!rv || typeof rv !== 'string') continue;
+        addKey(rv, cid);
+        if (rv.indexOf('/') >= 0 || rv.indexOf('\\') >= 0) addKey(normP(rv), cid);
+        if (toRefFn && (rv.startsWith('blob:') || rv.startsWith('data:image/'))) {
+          const rf = toRefFn(rv);
+          if (rf && rf !== rv) addKey(rf, cid);
+        }
+      }
+      if (a.id) addKey('cimg:' + String(a.id), cid);
+    };
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a && a.id) indexItem(a, String(a.id));
+    }
+    if (scanItems) {
+      for (let i = 0; i < scanItems.length; i++) {
+        const it = scanItems[i];
+        if (it && it.uid) indexItem(it, String(it.uid));
+      }
+    }
+    if (webRefs) {
+      for (let i = 0; i < webRefs.length; i++) {
+        const it = webRefs[i];
+        if (it && it.uid) indexItem(it, String(it.uid));
+      }
+    }
+    if (!commonAssets) {
+      _usedRefMapCache = { list, sig, at: Date.now(), byRef };
+    }
+    return byRef;
+  }
+  function computeScenarioUsedAssetIds(sc, commonAssets) {
+    if (!sc || typeof sc !== 'object' || sc._detailHydrated === false) return Array.isArray(sc && sc.usedAssetIds) ? sc.usedAssetIds : [];
+    const byRef = getCommonAssetRefMap(commonAssets);
+    const toRefFn = typeof urlToRef === 'function' ? urlToRef : (typeof window !== 'undefined' && typeof window.urlToRef === 'function' ? window.urlToRef : null);
+    const normP = p => String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').trim().toLowerCase();
+    const found = new Set();
+    const matchStr = v => {
+      if (!v || typeof v !== 'string') return;
+      let hits = byRef.get(v);
+      if (hits) hits.forEach(cid => found.add(cid));
+      if (v.indexOf('/') >= 0 || v.indexOf('\\') >= 0) {
+        hits = byRef.get(normP(v));
+        if (hits) hits.forEach(cid => found.add(cid));
+      }
+      if (toRefFn && (v.startsWith('blob:') || v.startsWith('data:image/'))) {
+        const rf = toRefFn(v);
+        if (rf && rf !== v) {
+          hits = byRef.get(rf);
+          if (hits) hits.forEach(cid => found.add(cid));
+        }
+      }
+    };
+    const walk = (node, inRooms) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) walk(node[i], inRooms); return; }
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (k.charAt(0) === '_') continue;
+        const v = node[k];
+        if (typeof v === 'string') {
+          if (!v) continue;
+          matchStr(v);
+          if ((k === 'assetUid' || k === 'assetId' || k === 'visualUid' || k === 'seUid' || k === 'uid') && (v.startsWith('cimg:') || v.startsWith('lib:'))) {
+            found.add(v.startsWith('cimg:') ? v.slice(5) : v);
+          } else if (inRooms && (k === 'path' || k === 'filePath' || k === 'visualPath' || k === 'sePath') && (v.indexOf('/') >= 0 || v.indexOf('\\') >= 0 || v.startsWith('idb-asset://') || v.startsWith('cloud-asset://'))) {
+            found.add('path:' + normP(v));
+          }
+        } else if (v && typeof v === 'object') {
+          walk(v, inRooms);
+        }
+      }
+    };
+    if (Array.isArray(sc.ccfRooms)) walk(sc.ccfRooms, true);
+    if (Array.isArray(sc.images)) walk(sc.images, false);
+    if (Array.isArray(sc.assetCatalog)) walk(sc.assetCatalog, false);
+    if (Array.isArray(sc.docs)) walk(sc.docs, false);
+    return [...found];
+  }
+  function cloneScenarioForHistory(sc) {
+    if (!sc || typeof sc !== 'object') return null;
+    const toRefFn = typeof urlToRef === 'function' ? urlToRef : (typeof window !== 'undefined' && typeof window.urlToRef === 'function' ? window.urlToRef : null);
+    const json = JSON.stringify(sc, (k, v) => {
+      if (k === 'docTexts' || k === 'assetCatalog' || k === '_detailHydrated' || k === '_preserveStoredDetail') return undefined;
+      if (toRefFn && typeof v === 'string' && (v.startsWith('blob:') || (v.startsWith('data:image/') && v.length >= 5000))) {
+        return toRefFn(v);
+      }
+      return v;
+    });
+    const out = json ? JSON.parse(json) : {};
+    out._detailHydrated = sc._detailHydrated !== false;
+    return out;
+  }
+  window.isScenarioDetailHydrated = isScenarioDetailHydrated;
+  window.extractScenarioDetail = extractScenarioDetail;
+  window.stripScenarioDetailForIndex = stripScenarioDetailForIndex;
+  window.sanitizeScenarioDetailObject = sanitizeScenarioDetailObject;
+  window.applyScenarioDetail = applyScenarioDetail;
+  window.computeScenarioUsedAssetIds = computeScenarioUsedAssetIds;
+  window.cloneScenarioForHistory = cloneScenarioForHistory;
+
+  function migrateSubItemUnderlineV1(state) {
+    if (!state || typeof state !== 'object' || state._migratedSubItemUnderlineV1) return false;
+    const setSubsUnderline = blocks => {
+      if (!Array.isArray(blocks)) return;
+      blocks.forEach(b => {
+        if (!b || !Array.isArray(b.subItems)) return;
+        b.subItems.forEach(si => {
+          if (!si || typeof si !== 'object') return;
+          if (typeof isSubSplit === 'function' ? isSubSplit(si) : (si.type === 'split' || si.type === 'divider')) return;
+          if (typeof isSubImage === 'function' ? isSubImage(si) : (si.type === 'image')) return;
+          si.style = 'underline';
+        });
+      });
+    };
+    (Array.isArray(state.scenarios) ? state.scenarios : []).forEach(sc => {
+      if (!sc || typeof sc !== 'object' || sc._detailHydrated === false) return;
+      ['publicBlocks', 'fullBlockData', 'secretBlocks', 'blocks'].forEach(k => setSubsUnderline(sc[k]));
+      if (Array.isArray(sc.secretHOs)) {
+        sc.secretHOs.forEach(h => { if (h && typeof h === 'object') setSubsUnderline(h.blocks); });
+      }
+    });
+    state._migratedSubItemUnderlineV1 = true;
+    if (typeof window !== 'undefined') window.__migratedSubItemUnderlineThisBoot = true;
+    return true;
+  }
+  if (typeof window !== 'undefined') window.migrateSubItemUnderlineV1 = migrateSubItemUnderlineV1;
+
   // 起動時に読み込んだ保存データの形を整える（旧バージョン・手編集・同期の不具合などで壊れた項目があっても、起動が止まらないように）
-  function repairLoadedState(s) {
+  function repairLoadedState(s, opts) {
     if (!s || typeof s !== 'object') return s;
+    const isIndex = !!(opts && opts.isIndex);
     const objs = a => (Array.isArray(a) ? a : []).filter(x => x && typeof x === 'object' && !Array.isArray(x));
     s.scenarios = objs(s.scenarios); s.channels = objs(s.channels); s.history = objs(s.history);
     const hadBlob = cleanStaleBlobUrls(s, { forceClear: true });
-    const r = sanitizeImported(s) || s;
+    const r = sanitizeImported(s, { isIndex }) || s;
     if (!Array.isArray(r.tagPresets)) r.tagPresets = mergeTagNames(DEFAULT_TAG_PRESETS, r.customTags);
+    const didSubMigrate = isIndex ? false : migrateSubItemUnderlineV1(r);
     let hadMojibake = false;
     (r.scenarios || []).forEach(sc => {
       const res = clearScenarioMojibakeFields(sc);
@@ -428,7 +669,7 @@ console.info('Discord forum tool', APP_VERSION);
         window.__mojibakeRepairPendingIds.add(String(sc.id));
       }
     });
-    if (cleanStaleBlobUrls(r, { forceClear: true }) || hadBlob || hadMojibake) {
+    if (cleanStaleBlobUrls(r, { forceClear: true }) || hadBlob || hadMojibake || didSubMigrate) {
       setTimeout(() => { try { if (typeof saveState === 'function') saveState(false, { skipDetailEdited: true }); } catch (_) {} }, 0);
     }
     if (hadMojibake && typeof window.repairMojibakeScenariosAsync === 'function') {
@@ -436,8 +677,9 @@ console.info('Discord forum tool', APP_VERSION);
     }
     return r;
   }
-  function sanitizeImported(o) {
+  function sanitizeImported(o, opts) {
     if (!o || typeof o !== 'object' || !Array.isArray(o.scenarios) || !Array.isArray(o.channels)) return null;
+    const isIndexMode = !!(opts && opts.isIndex);
     o.channels = o.channels.filter(c => c && typeof c === 'object').map(c => ({ ...c, id: _s(c.id), name: _s(c.name), webhookUrl: _s(c.webhookUrl).trim(),
       tags: (Array.isArray(c.tags) ? c.tags : []).filter(t => t && typeof t === 'object').map(t => ({ name: _s(t.name), id: _s(t.id).trim() })) }));
     o.scenarios = o.scenarios.filter(x => x && typeof x === 'object').map(x => {
@@ -474,11 +716,11 @@ console.info('Discord forum tool', APP_VERSION);
       out.hoverImages = (Array.isArray(x.hoverImages) ? x.hoverImages : []).map(_s).filter(Boolean).slice(0, 4);
       if (x.sourcePath != null) out.sourcePath = _s(x.sourcePath);
       out.detailEdited = !!x.detailEdited;
+      if (x.titleEdited) out.titleEdited = true;
       out.cloudKeepAssets = !!x.cloudKeepAssets;
-      const rawImgs = Array.isArray(x.images) ? x.images : [];
-      const imgPinMap = new Map(rawImgs.filter(a => a && a.id).map(a => [String(a.id), !!a.cloudAlwaysCarry]));
-      out.imageCategories = sanitizeCats(x.imageCategories, DEFAULT_SCENARIO_CATS); out.images = sanitizeAssets(x.images, out.imageCategories); out.docs = sanitizeDocs(x.docs);
-      out.images.forEach(a => { if (a && a.id && imgPinMap.get(String(a.id))) a.cloudAlwaysCarry = true; });
+      if (Array.isArray(x.usedAssetIds)) {
+        out.usedAssetIds = x.usedAssetIds.map(_s).filter(Boolean);
+      }
       if (Array.isArray(x.assetCatalog)) {
         out.assetCatalog = x.assetCatalog
           .filter(it => it && typeof it === 'object')
@@ -493,13 +735,27 @@ console.info('Discord forum tool', APP_VERSION);
             tags: Array.isArray(it.tags) ? it.tags.map(_s).filter(Boolean) : []
           }));
       }
-      if (Array.isArray(x.fullBlockData)) out.fullBlockData = sanitizeBlocks(x.fullBlockData);
-      if (Array.isArray(x.publicBlocks)) out.publicBlocks = sanitizeBlocks(x.publicBlocks);
-      if (x.docTexts && typeof x.docTexts === 'object' && !Array.isArray(x.docTexts) && x.docTexts.__cloudBlob) {
-        out.docTexts = { __cloudBlob: _s(x.docTexts.__cloudBlob) };
+      const isUnhydrated = isIndexMode || x._detailHydrated === false;
+      if (isUnhydrated) {
+        for (let di = 0; di < SCENARIO_DETAIL_KEYS.length; di++) {
+          const dk = SCENARIO_DETAIL_KEYS[di];
+          if (dk in out) delete out[dk];
+        }
+        out._detailHydrated = false;
+      } else {
+        const rawImgs = Array.isArray(x.images) ? x.images : [];
+        const imgPinMap = new Map(rawImgs.filter(a => a && a.id).map(a => [String(a.id), !!a.cloudAlwaysCarry]));
+        out.imageCategories = sanitizeCats(x.imageCategories, DEFAULT_SCENARIO_CATS); out.images = sanitizeAssets(x.images, out.imageCategories); out.docs = sanitizeDocs(x.docs);
+        out.images.forEach(a => { if (a && a.id && imgPinMap.get(String(a.id))) a.cloudAlwaysCarry = true; });
+        if (Array.isArray(x.fullBlockData)) out.fullBlockData = sanitizeBlocks(x.fullBlockData);
+        if (Array.isArray(x.publicBlocks)) out.publicBlocks = sanitizeBlocks(x.publicBlocks);
+        if (x.docTexts && typeof x.docTexts === 'object' && !Array.isArray(x.docTexts) && x.docTexts.__cloudBlob) {
+          out.docTexts = { __cloudBlob: _s(x.docTexts.__cloudBlob) };
+        }
+        if (Array.isArray(x.ccfRooms)) { out.ccfRooms = x.ccfRooms; out.ccfActiveRoomId = x.ccfActiveRoomId || (x.ccfRooms[0] ? x.ccfRooms[0].id : null); }
+        else if (x.ccfRooms && typeof x.ccfRooms === 'object' && x.ccfRooms.__cloudBlob) { out.ccfRooms = { __cloudBlob: _s(x.ccfRooms.__cloudBlob) }; }
+        out._detailHydrated = true;
       }
-      if (Array.isArray(x.ccfRooms)) { out.ccfRooms = x.ccfRooms; out.ccfActiveRoomId = x.ccfActiveRoomId || (x.ccfRooms[0] ? x.ccfRooms[0].id : null); }
-      else if (x.ccfRooms && typeof x.ccfRooms === 'object' && x.ccfRooms.__cloudBlob) { out.ccfRooms = { __cloudBlob: _s(x.ccfRooms.__cloudBlob) }; }
       return out;
     });
     o.history = (Array.isArray(o.history) ? o.history : []).filter(h => h && typeof h === 'object');
@@ -738,7 +994,7 @@ console.info('Discord forum tool', APP_VERSION);
     if (!sc || typeof sc !== 'object') return;
     const hasFull = Array.isArray(sc.fullBlockData) && sc.fullBlockData.length > 0;
     const hasPub = Array.isArray(sc.publicBlocks) && sc.publicBlocks.length > 0;
-    if (!hasFull && hasPub) {
+    if (!hasFull && hasPub && !(Array.isArray(sc.fullBlockData) && sc.detailEdited)) {
       sc.fullBlockData = sanitizeBlocks(JSON.parse(JSON.stringify(sc.publicBlocks)));
     } else if (hasFull && hasPub) {
       tagSummaryFields(sc.fullBlockData);
@@ -776,6 +1032,12 @@ console.info('Discord forum tool', APP_VERSION);
     }
   }
   function writeFlatToBlocks(sc, create) {   // フラット項目の値をブロックへ反映（create=true なら無い概要項目は追加）
+    if (sc && sc._detailHydrated === false) {
+      if (typeof window !== 'undefined' && typeof window.ensureScenarioHydratedSync === 'function' && sc.id) {
+        window.ensureScenarioHydratedSync(sc.id);
+      }
+      if (sc._detailHydrated === false) return;
+    }
     if (sc && typeof sc === 'object' && typeof normalizeSystemName === 'function' && sc.system) {
       sc.system = normalizeSystemName(sc.system);
     }
@@ -809,12 +1071,24 @@ console.info('Discord forum tool', APP_VERSION);
     }
   }
   function ensureScenarioBlocks(sc) {   // ブロックが無い旧データ・手動追加データは、フラット項目からブロックを作る
+    if (sc && sc._detailHydrated === false) {
+      if (typeof window !== 'undefined' && typeof window.ensureScenarioHydratedSync === 'function' && sc.id) {
+        window.ensureScenarioHydratedSync(sc.id);
+      }
+      if (sc._detailHydrated === false) return Array.isArray(sc.fullBlockData) ? sc.fullBlockData : [];
+    }
     syncPublicAndFullBlocks(sc);
     if (Array.isArray(sc.fullBlockData) && sc.fullBlockData.length) { tagSummaryFields(sc.fullBlockData); return sc.fullBlockData; }
     sc.fullBlockData = createDefaultBlocks(); tagSummaryFields(sc.fullBlockData); writeFlatToBlocks(sc, true);
     return sc.fullBlockData;
   }
   function deriveFlat(sc) {   // ブロック → フラット項目（保存のたびにここだけで作る）
+    if (sc && sc._detailHydrated === false) {
+      if (typeof window !== 'undefined' && typeof window.ensureScenarioHydratedSync === 'function' && sc.id) {
+        window.ensureScenarioHydratedSync(sc.id);
+      }
+      if (sc._detailHydrated === false) return sc;
+    }
     const blocks = ensureScenarioBlocks(sc), sum = blocks.find(b => b.type === 'summary_container');
     FLAT_FIELDS.forEach(f => {
       const it = findSummaryItem(sum, f);
@@ -876,7 +1150,12 @@ console.info('Discord forum tool', APP_VERSION);
     localSyncPath: '',
     webDirName: '',
     compressImagesWebp: true,
+    imageCompressMode: 'high_orig',
     uploadScope: 'edited_only',
+    excludeRawDistributionZip: true,
+    excludePdfFromCloudPack: false,
+    excludeAudioFromCloudPack: false,
+    excludeLargePdfOverMB: 20,
     webAssetSyncMode: 'edited_only',
     gdriveBridgeToken: '',
     gdriveBridgeExpiresAt: 0,
@@ -884,14 +1163,30 @@ console.info('Discord forum tool', APP_VERSION);
   };
   function sanitizeCloudSettings(cs) {
     const src = (cs && typeof cs === 'object' && !Array.isArray(cs)) ? cs : {};
+    const rawPdfLimit = src.excludeLargePdfOverMB;
+    const excludeLargePdfOverMB = (rawPdfLimit === 0 || rawPdfLimit === false || rawPdfLimit === '0')
+      ? 0
+      : (Number.isFinite(Number(rawPdfLimit)) && Number(rawPdfLimit) > 0
+        ? Math.min(500, Math.round(Number(rawPdfLimit)))
+        : 20);
+    const rawMode = src.imageCompressMode;
+    const imageCompressMode = (rawMode === 'high_orig' || rawMode === 'compact' || rawMode === 'none')
+      ? rawMode
+      : (src.compressImagesWebp === false ? 'none' : 'high_orig');
+    const compressImagesWebp = imageCompressMode !== 'none';
     return {
       syncFirestoreText: src.syncFirestoreText !== false,
       syncGDriveAssets: src.syncGDriveAssets !== false,
       folderSyncEnabled: !!src.folderSyncEnabled,
       localSyncPath: _s(src.localSyncPath).trim(),
       webDirName: _s(src.webDirName).trim(),
-      compressImagesWebp: src.compressImagesWebp !== false,
+      compressImagesWebp,
+      imageCompressMode,
       uploadScope: src.uploadScope === 'all' ? 'all' : 'edited_only',
+      excludeRawDistributionZip: src.excludeRawDistributionZip !== false,
+      excludePdfFromCloudPack: !!src.excludePdfFromCloudPack,
+      excludeAudioFromCloudPack: !!src.excludeAudioFromCloudPack,
+      excludeLargePdfOverMB,
       webAssetSyncMode: (src.webAssetSyncMode === 'auto_all' || src.webAssetSyncMode === 'manual') ? src.webAssetSyncMode : 'edited_only',
       gdriveBridgeToken: _s(src.gdriveBridgeToken).trim(),
       gdriveBridgeExpiresAt: Number(src.gdriveBridgeExpiresAt) || 0,
@@ -928,91 +1223,6 @@ console.info('Discord forum tool', APP_VERSION);
   const _fu = new WeakMap();
   function revokeFileUrl(f) { if (f && _fu.has(f)) { try { URL.revokeObjectURL(_fu.get(f)); } catch (e) { logSoft('revokeFileUrl', e); } _fu.delete(f); } }
   function fileUrl(f) { if (!_fu.has(f)) _fu.set(f, URL.createObjectURL(f)); return _fu.get(f); }
-  function isMojibakeText(rawStr, opts) {
-    const s = String(rawStr == null ? '' : rawStr);
-    if (!s.trim()) return false;
-    if (/\uFFFD/.test(s)) return true;
-    if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(s)) return true;
-    if (/[\uFFFD].*B$/m.test(s)) return true;
-    const hasJp = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]/.test(s);
-    if (hasJp && /[\uAC00-\uD7AF]/.test(s)) return true;
-    const normSpace = s.replace(/[\u00A0\u00B0\u00B1\u00D7\u00F7]/g, ' ');
-    if (hasJp && /[\u0080-\u024F]/.test(normSpace)) return true;
-    if (opts && opts.checkHiragana === false) return false;
-    if (opts && opts.allowUrlOnly && /^(?:https?:\/\/\S+[\s\r\n]*)+$/i.test(s.trim())) return false;
-    const bodyChars = s.replace(/[\s\p{P}\p{S}]+/gu, '');
-    if (!bodyChars.length) return false;
-    const hiraCount = (bodyChars.match(/[\u3041-\u3096]/g) || []).length;
-    return (hiraCount / bodyChars.length) < 0.15;
-  }
-  function isNoteMojibake(rawStr) {
-    const s = String(rawStr == null ? '' : rawStr);
-    if (!s.trim()) return false;
-    if (/[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(s)) return true;
-    if (s.trim().length < 15 && !/[\uAC00-\uD7AF\u0080-\u024F]/.test(s.replace(/[\u00A0\u00B0\u00B1\u00D7\u00F7]/g, ' ')) && !/B$/m.test(s)) return false;
-    return isMojibakeText(s, { allowUrlOnly: true });
-  }
-  function isGarbageSynopsisText(rawStr) {
-    const s = String(rawStr == null ? '' : rawStr).trim();
-    if (!s) return false;
-    if (isMojibakeText(s)) return true;
-    const norm = s.normalize('NFKC').replace(/\s+/g, ' ').trim();
-    if (/^(?:TRPG|タイトル|開始)(?:\s*[/／|｜・,、\s]+\s*(?:TRPG|タイトル|開始))*$/i.test(norm)) return true;
-    if (norm.length <= 24 && /(?:TRPG\s*[/／]\s*タイトル|タイトル\s*[/／]\s*開始)/.test(norm)) return true;
-    return false;
-  }
-  function clearScenarioMojibakeFields(sc) {
-    if (!sc || typeof sc !== 'object') return { cleared: false, needSynopsisRepair: false };
-    let cleared = false, needSynopsisRepair = false;
-    if (typeof sc.trailer === 'string' && isGarbageSynopsisText(sc.trailer)) {
-      sc.trailer = '';
-      cleared = true;
-      needSynopsisRepair = true;
-    }
-    if (typeof sc.synopsis === 'string' && isGarbageSynopsisText(sc.synopsis)) {
-      sc.synopsis = '';
-      cleared = true;
-      needSynopsisRepair = true;
-    }
-    if (typeof sc.notes === 'string' && isNoteMojibake(sc.notes)) {
-      sc.notes = '';
-      cleared = true;
-    }
-    const cleanBlockArr = arr => {
-      if (!Array.isArray(arr)) return;
-      arr.forEach(b => {
-        if (!b || typeof b !== 'object') return;
-        const lbl = String(b.label || b.keyName || b.id || '');
-        const isSynBlock = b.id === 'intro' || /あらすじ|概要|トレーラー|イントロ|synopsis|trailer|intro/i.test(lbl);
-        const isNoteBlock = b.id === 'notes' || /備考|注意|メモ|notes/i.test(lbl);
-        const checkFn = isSynBlock ? (v => isGarbageSynopsisText(v)) : (isNoteBlock ? isNoteMojibake : (v => isMojibakeText(v, { allowUrlOnly: true })));
-        if (typeof b.val === 'string' && b.val && (isSynBlock || isNoteBlock || /[\uFFFD\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/.test(b.val))) {
-          if (checkFn(b.val)) {
-            b.val = '';
-            cleared = true;
-            if (isSynBlock) needSynopsisRepair = true;
-          }
-        }
-        if (typeof b.freeText === 'string' && b.freeText && isGarbageSynopsisText(b.freeText)) {
-          b.freeText = '';
-          cleared = true;
-          if (isSynBlock || b.type === 'summary_container') needSynopsisRepair = true;
-        }
-        if (Array.isArray(b.subItems)) {
-          b.subItems.forEach(si => {
-            if (si && typeof si.val === 'string' && si.val && checkFn(si.val)) {
-              si.val = '';
-              cleared = true;
-              if (isSynBlock) needSynopsisRepair = true;
-            }
-          });
-        }
-      });
-    };
-    cleanBlockArr(sc.fullBlockData);
-    cleanBlockArr(sc.publicBlocks);
-    return { cleared, needSynopsisRepair };
-  }
   function cleanExtractedText(raw, opts) {
     let s = String(raw == null ? '' : raw).replace(/[\uE000-\uF8FF]/g, '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
     if (opts && opts.checkGarbled && isMojibakeText(s)) return '';
@@ -1061,9 +1271,6 @@ console.info('Discord forum tool', APP_VERSION);
     cands.sort((a, b) => score(b) - score(a));
     return normLn(cands[0] || '');
   }
-  window.isMojibakeText = isMojibakeText;
-  window.isGarbageSynopsisText = isGarbageSynopsisText;
-  window.clearScenarioMojibakeFields = clearScenarioMojibakeFields;
   window.cleanExtractedText = cleanExtractedText;
   window.decodeTextBytes = decodeTextBytes;
 
@@ -1105,7 +1312,7 @@ console.info('Discord forum tool', APP_VERSION);
       const g = id => { const e = document.getElementById(id); return e ? e.value : ''; };
       const d = { title: g('title'), shop: g('topShopUrl'), trailer: g('topTrailer'), decor: g('topTrailerDecor'), reply: g('autoReplyText'),
         vertical: document.getElementById('verticalImageMode').checked, noImage: document.getElementById('noImageMode').checked,
-        blocks: blockOrder.map(b => ({ ...b, file: null })),
+        blocks: blockOrder.map(b => typeof stripBlockFiles === 'function' ? stripBlockFiles(b) : ({ ...b, file: null })),
         channelIds: selectedChannelIds(),
         tags: [...activeTagNames], scenarioId: currentScenarioId, secretHOs: typeof secretHOs !== 'undefined' ? secretHOs : [] };
       window.idbSetRaw('draft', serializeState(d)).catch(e => logSoft('async', e));
