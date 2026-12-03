@@ -3665,7 +3665,7 @@ summary {
 
 /* ===== Discordプレビュー：概要項目の2列（ラベル／値）頭揃え ===== */
 .prv-sum-row { display: flex; align-items: flex-start; }
-.prv-sum-label { white-space: nowrap; flex-shrink: 0; }
+.prv-sum-label { white-space: pre; flex-shrink: 0; }
 .prv-sum-val { white-space: pre-wrap; flex: 1; min-width: 0; }
 
 /* ===== 資料ビューワ：範囲選択・整形コピー ===== */

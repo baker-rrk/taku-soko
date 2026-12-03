@@ -1647,18 +1647,63 @@
 
       const getDedupKey = s => (typeof window.getScenarioDedupKey === 'function')
         ? window.getScenarioDedupKey(s)
-        : ((dnd && dnd.normalizeForMatch) ? dnd.normalizeForMatch(typeof s === 'string' ? s : (s && s.title)) : String(typeof s === 'string' ? s : (s && s.title) || '').trim().toLowerCase());
+        : ((dnd && dnd.normalizeForMatch)
+          ? dnd.normalizeForMatch(typeof s === 'string' ? s : (s && s.title))
+          : String(typeof s === 'string' ? s : (s && s.title) || '').normalize('NFKC').trim().toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ''));
       const getPathKey = p => (typeof window.getScenarioSourcePathKey === 'function')
         ? window.getScenarioSourcePathKey(p)
-        : String(p || '').trim().toLowerCase();
-
-      const areIndependentPaths = (pkA, pkB) => {
-        if (!pkA || !pkB || pkA === pkB) return false;
-        if (pkB.startsWith(pkA + '/') || pkA.startsWith(pkB + '/')) return false;
-        return true;
-      };
+        : String(p || '').normalize('NFKC').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 
       const list = CCF.scenarioList();
+      const existsMap = new Map();
+      const existingSrcPaths = [...new Set(list.map(s => String(s && s.sourcePath || '').trim()).filter(p => p && !/^(?:cloud-asset:|idb-asset:|doc-text:|missing-doc:|zipview:|https?:|data:|blob:)/i.test(p)))];
+      if (existingSrcPaths.length) {
+        if (ipc) {
+          try {
+            const exRes = await ipc.invoke('taku:paths-exists-batch', existingSrcPaths);
+            if (exRes && typeof exRes === 'object') {
+              existingSrcPaths.forEach(p => {
+                const v = !!exRes[p];
+                existsMap.set(p, v);
+                existsMap.set(getPathKey(p), v);
+              });
+            }
+          } catch (_) { }
+        } else if (typeof fs !== 'undefined' && fs && typeof fs.existsSync === 'function') {
+          existingSrcPaths.forEach(p => {
+            let v = false;
+            try { v = !!fs.existsSync(p); } catch (_) { v = false; }
+            existsMap.set(p, v);
+            existsMap.set(getPathKey(p), v);
+          });
+        }
+      }
+      entries.forEach(ent => {
+        if (ent && ent.p) {
+          existsMap.set(ent.p, true);
+          existsMap.set(getPathKey(ent.p), true);
+        }
+      });
+      const isRealExistingPath = rawP => {
+        const raw = String(rawP || '').trim();
+        if (!raw || /^(?:cloud-asset:|idb-asset:|doc-text:|missing-doc:|zipview:|https?:|data:|blob:)/i.test(raw)) return false;
+        const pk = getPathKey(raw);
+        if (!pk) return false;
+        if (existsMap.has(raw)) return !!existsMap.get(raw);
+        if (existsMap.has(pk)) return !!existsMap.get(pk);
+        if (typeof window.isRealLocalSourcePath === 'function') return window.isRealLocalSourcePath(raw, { existsMap });
+        if (typeof fs !== 'undefined' && fs && typeof fs.existsSync === 'function') {
+          try { return !!fs.existsSync(raw); } catch (_) { return false; }
+        }
+        return false;
+      };
+      const areIndependentPaths = (rawA, rawB) => {
+        const pkA = getPathKey(rawA), pkB = getPathKey(rawB);
+        if (!pkA || !pkB || pkA === pkB) return false;
+        if (pkB.startsWith(pkA + '/') || pkA.startsWith(pkB + '/')) return false;
+        return isRealExistingPath(rawA) && isRealExistingPath(rawB);
+      };
+
       const byPath = new Map(), byTitle = new Map();
       const addByTitle = (k, s) => {
         if (!k || !s) return;
@@ -1677,9 +1722,9 @@
       const touchedIds = [];
       const runWatchBody = async () => {
         for (const ent of entries) {
-          const rawBase = ent.dir ? path.basename(ent.p) : path.basename(ent.p, path.extname(ent.p));
+          const rawBase = String(ent.dir ? path.basename(ent.p) : path.basename(ent.p, path.extname(ent.p))).normalize('NFC');
           if (ent.dir && isCatDir(rawBase)) continue;
-          const rawParent = path.basename(path.dirname(ent.p));
+          const rawParent = String(path.basename(path.dirname(ent.p)) || '').normalize('NFC');
           const parentName = (rawParent && rawParent !== path.parse(ent.p).root) ? rawParent : '';
           const parsedTitle = (M && M.extractTitleAndSystem)
             ? M.extractTitleAndSystem(rawBase, parentName)
@@ -1694,10 +1739,23 @@
           };
           const entPathKey = getPathKey(ent.p);
           const normKey = getDedupKey(title);
-          const titleHits = normKey ? (byTitle.get(normKey) || []) : [];
+          const rawNormKey = getDedupKey(rawBase);
+          const titleHits = [...new Set([
+            ...(normKey ? (byTitle.get(normKey) || []) : []),
+            ...(rawNormKey && rawNormKey !== normKey ? (byTitle.get(rawNormKey) || []) : [])
+          ])];
+          const nonIndepHits = titleHits.filter(cand => !areIndependentPaths(cand.sourcePath, ent.p));
           let sc = (entPathKey ? byPath.get(entPathKey) : null)
-            || titleHits.find(cand => !areIndependentPaths(getPathKey(cand.sourcePath), entPathKey))
+            || nonIndepHits.find(cand => !isRealExistingPath(cand.sourcePath))
+            || nonIndepHits[0]
             || null;
+          if (!sc && typeof window.areSubtitleVariantTitles === 'function') {
+            const subHits = list.filter(cand => cand && !isRealExistingPath(cand.sourcePath) && (
+              window.areSubtitleVariantTitles(cand.title, title)
+              || (rawBase !== title && window.areSubtitleVariantTitles(cand.title, rawBase))
+            ));
+            if (subHits.length === 1) sc = subHits[0];
+          }
           const isNewSc = !sc;
           if (!sc && typeof appState !== 'undefined' && Array.isArray(appState.scenarios)) {
             sc = {
@@ -1721,8 +1779,17 @@
             await window.ensureScenarioHydrated(sc.id);
           }
           if (!sc) continue;
-          if (!sc.sourcePath) sc.sourcePath = ent.p;
           let scDirty = false;
+          const curPathKey = getPathKey(sc.sourcePath);
+          const curPathExists = isRealExistingPath(sc.sourcePath);
+          const entIsAncestor = !!(curPathKey && entPathKey && curPathKey.startsWith(entPathKey + '/'));
+          if (!sc.sourcePath || !curPathExists || entIsAncestor) {
+            if (sc.sourcePath !== ent.p) {
+              sc.sourcePath = ent.p;
+              if (entPathKey) byPath.set(entPathKey, sc);
+              scDirty = true;
+            }
+          }
           if (typeof window.clearScenarioMojibakeFields === 'function') {
             const mjRes = window.clearScenarioMojibakeFields(sc);
             if (mjRes && mjRes.cleared) scDirty = true;

@@ -716,8 +716,8 @@
       if (b.type === 'summary_container') {
         b.items.forEach(it => {
           if (it.val && it.val.trim()) {
-            const key = (it.keyName || '').trim();
-            const labelPrefix = key ? `${cfg.subPre}${key}${cfg.subPost}` : '';
+            const rawKey = String(it.keyName != null ? it.keyName : '');
+            const labelPrefix = rawKey.trim() ? `${cfg.subPre}${rawKey}${cfg.subPost}` : '';
             const itemLines = (typeof formatSummaryMultilineLines === 'function')
               ? formatSummaryMultilineLines(labelPrefix, it.val)
               : (() => {

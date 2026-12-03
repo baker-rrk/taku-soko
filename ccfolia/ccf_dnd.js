@@ -571,10 +571,16 @@
   /** 同名のシナリオ（タイトルが同じ）を探し、無ければシナリオDBへ新規追加する */
   function findOrCreateScenario(title, opts) {
     const list = CCF.scenarioList();
-    let sc = list.find(s => titlesSame(s.title, title)), created = false;
+    const srcPath = opts && opts.sourcePath ? String(opts.sourcePath).trim() : '';
+    const isIndep = (s, p) => !!(p && typeof window !== 'undefined' && typeof window.areIndependentSourcePaths === 'function' && window.areIndependentSourcePaths(s, { sourcePath: p }));
+    const pathKey = srcPath && typeof window !== 'undefined' && typeof window.getScenarioSourcePathKey === 'function' ? window.getScenarioSourcePathKey(srcPath) : '';
+    let sc = (pathKey && list.find(s => s && s.sourcePath && window.getScenarioSourcePathKey(s.sourcePath) === pathKey))
+      || list.find(s => titlesSame(s.title, title) && !isIndep(s, srcPath))
+      || null;
+    let created = false;
     if (!sc) {
       sc = { id: uid(), title, system: (opts && opts.inheritedSystem) || '', playerCount: (opts && opts.inheritedPlayerCount) || '', lostRate: (opts && opts.inheritedLostRate) || '', tags: [], postedChannels: [], trailer: '', trailerDecor: 'default', shopUrl: '', autoReply: '' };
-      if (opts && opts.sourcePath) sc.sourcePath = opts.sourcePath;
+      if (srcPath) sc.sourcePath = srcPath;
       deriveFlat(sc);
       applyInheritedMeta(sc, {
         system: (opts && opts.inheritedSystem) || '',
@@ -586,6 +592,8 @@
       if (!(opts && opts.deferSave)) {
         saveState(false, { skipDetailEdited: true }); try { populateScenarioDBSelect(); renderDBView(true); } catch (e) { console.warn('[ccf] 一覧の更新に失敗', e); }
       }
+    } else if (srcPath && (!sc.sourcePath || (typeof window !== 'undefined' && typeof window.isRealLocalSourcePath === 'function' && !window.isRealLocalSourcePath(sc.sourcePath)))) {
+      sc.sourcePath = srcPath;
     }
     return { sc, created };
   }
@@ -762,7 +770,8 @@
           const k = window.getScenarioDedupKey(raw);
           if (k) return k;
         }
-        return origNorm(applyExtraTitleCleanse(raw));
+        const rawStr = String(typeof raw === 'string' ? raw : (raw && raw.title) || '').normalize('NFKC');
+        return origNorm(applyExtraTitleCleanse(rawStr));
       };
     }
     if (origIsAssetSubdir) {
@@ -779,13 +788,33 @@
       ? M.normalizeForMatch(raw)
       : cleanseTitle(raw).normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ''));
   const looseSame = (a, b) => { const x = normalizeForMatch(a), y = normalizeForMatch(b); if (!x || !y) return false; if (x === y) return true; const [s, l] = x.length <= y.length ? [x, y] : [y, x]; return s.length >= 2 && l.includes(s); };
-  /** 既存シナリオ候補：正規化タイトルの完全一致のみで照合する（部分一致による別作品の誤統合を防ぐ） */
-  function findExisting(list, names) {
+  /** 既存シナリオ候補：正規化タイトルの完全一致（＋実在独立フォルダ保護・未紐付け1件限定のサブタイトル省略）で照合する */
+  function findExisting(list, names, opts) {
+    const srcPath = opts && opts.sourcePath ? String(opts.sourcePath).trim() : '';
+    const getPk = p => (typeof window !== 'undefined' && typeof window.getScenarioSourcePathKey === 'function')
+      ? window.getScenarioSourcePathKey(p)
+      : String(p || '').normalize('NFKC').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const isReal = p => (typeof window !== 'undefined' && typeof window.isRealLocalSourcePath === 'function')
+      ? window.isRealLocalSourcePath(p)
+      : false;
+    const isIndep = s => !!(srcPath && typeof window !== 'undefined' && typeof window.areIndependentSourcePaths === 'function' && window.areIndependentSourcePaths(s, { sourcePath: srcPath }));
+    const srcPk = srcPath ? getPk(srcPath) : '';
+    if (srcPk) {
+      const pathHit = list.find(s => s && s.sourcePath && getPk(s.sourcePath) === srcPk);
+      if (pathHit) return pathHit;
+    }
     for (const n of names) {
       const target = normalizeForMatch(n);
       if (!target) continue;
-      const h = list.find(s => normalizeForMatch(s.title) === target);
-      if (h) return h;
+      const hits = list.filter(s => s && normalizeForMatch(s.title) === target && !isIndep(s));
+      if (hits.length) return hits.find(s => !isReal(s.sourcePath)) || hits[0];
+    }
+    if (typeof window !== 'undefined' && typeof window.areSubtitleVariantTitles === 'function') {
+      for (const n of names) {
+        if (!n) continue;
+        const subHits = list.filter(s => s && !isReal(s.sourcePath) && window.areSubtitleVariantTitles(s.title, n));
+        if (subHits.length === 1) return subHits[0];
+      }
     }
     return null;
   }
@@ -850,11 +879,17 @@
     }
     title = String(title).trim() || base;
     // 既存シナリオと同名なら、重複作成せず確認のうえでマージ
-    const list = CCF.scenarioList(), ex = findExisting(list, [title, base]);
+    const list = CCF.scenarioList(), ex = findExisting(list, [title, base], { sourcePath: it.p });
     let sc, created = false, merged = false;
     if (ex) {
       const ok = await appConfirm('既存シナリオ『' + (ex.title || '無題') + '』に素材を追加・紐づけしますか？', { okText: '追加・紐づけする', cancelText: 'キャンセル' });
       if (!ok) return { skipped: true, declined: true };
+      if (ex._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
+        await window.ensureScenarioHydrated(ex.id);
+      }
+      if (it.p && (!ex.sourcePath || (typeof window !== 'undefined' && typeof window.isRealLocalSourcePath === 'function' && !window.isRealLocalSourcePath(ex.sourcePath)))) {
+        ex.sourcePath = it.p;
+      }
       sc = ex; merged = true;
     } else {
       const r = findOrCreateScenario(title, {

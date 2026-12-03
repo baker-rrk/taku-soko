@@ -211,6 +211,81 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     return String((sc && sc[f]) || '').split(/\r?\n/)[0].trim();
   }
 
+  function getUrlDedupKey(rawUrl) {
+    const u = (typeof safeUrl === 'function') ? safeUrl(rawUrl) : String(rawUrl || '').trim();
+    if (!u) return '';
+    try {
+      const parsed = new URL(u);
+      const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+      const pathname = parsed.pathname || '/';
+      if (host === 'booth.pm' || /\.booth\.pm$/i.test(host)) {
+        const bm = /^(?:\/(?:ja|en|zh-cn|zh-tw|ko))?\/items\/(\d+)(?:\/|$)/i.exec(pathname);
+        if (bm) return 'booth:item:' + bm[1];
+      }
+      const kept = [];
+      parsed.searchParams.forEach((val, key) => {
+        if (/^(?:utm_[a-z0-9_]+|fbclid|gclid|yclid|mc_cid|mc_eid|igshid)$/i.test(key)) return;
+        kept.push([key, val]);
+      });
+      kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+      const qs = kept.length ? ('?' + kept.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&')) : '';
+      const normPath = pathname.replace(/\/+$/, '');
+      return host + normPath + qs + (parsed.hash || '');
+    } catch (_) {
+      return u.split('#')[0].replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/+$/, '').toLowerCase();
+    }
+  }
+  function classifyScenarioExternalUrl(url, isShop) {
+    const u = (typeof safeUrl === 'function') ? safeUrl(url) : String(url || '').trim();
+    if (!u) return null;
+    let host = '', pathname = '/';
+    try {
+      const parsed = new URL(u);
+      host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+      pathname = parsed.pathname || '/';
+    } catch (_) { }
+    if (host === 'booth.pm' || /\.booth\.pm$/i.test(host)) {
+      const isShopTop = /^[a-z0-9-]+\.booth\.pm$/i.test(host) && !/\/items\//i.test(pathname);
+      return { url: u, icon: '🛍️', label: isShopTop ? 'BOOTH (Shop)' : 'BOOTH', kind: isShopTop ? 'booth-shop' : 'booth' };
+    }
+    if (/talto\.cc$/i.test(host)) return { url: u, icon: '📘', label: 'TALTO', kind: 'talto' };
+    if (/pixiv\.net$/i.test(host)) return { url: u, icon: '🎨', label: 'Pixiv', kind: 'pixiv' };
+    if (/^(x\.com|twitter\.com|mobile\.twitter\.com)$/i.test(host)) return { url: u, icon: '𝕏', label: 'X', kind: 'x' };
+    if (/^(youtube\.com|m\.youtube\.com|youtu\.be)$/i.test(host)) return { url: u, icon: '▶️', label: 'YouTube', kind: 'yt' };
+    if (/ccfolia\.com$/i.test(host)) return { url: u, icon: '🎲', label: 'ココフォリア', kind: 'ccf' };
+    if (/^(drive\.google\.com|docs\.google\.com)$/i.test(host)) return { url: u, icon: '📁', label: 'Google Drive', kind: 'gdrive' };
+    return { url: u, icon: '🔗', label: isShop ? 'ショップを開く' : (host || 'リンク'), kind: 'link' };
+  }
+  function collectScenarioLinksNormalized(sc, opts) {
+    if (!sc) return [];
+    const seen = new Set(), out = [];
+    const push = (url, isShop) => {
+      const info = classifyScenarioExternalUrl(url, isShop);
+      if (!info) return;
+      const key = getUrlDedupKey(info.url) || info.url;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(info);
+    };
+    const getUrls = t => (typeof extractUrlsFromText === 'function')
+      ? extractUrlsFromText(t)
+      : (String(t || '').match(/https?:\/\/[^\s<>"'「」『』【】（）()、。]+/gi) || []).map(r => r.replace(/[.,;:!?)\]」』、。]+$/, ''));
+    if (sc.shopUrl) push(sc.shopUrl, true);
+    if (sc.memo) getUrls(sc.memo).forEach(u => push(u, false));
+    if (!(opts && opts.cardOnly)) {
+      if (sc.notes) getUrls(sc.notes).forEach(u => push(u, false));
+      if (sc.trailer) getUrls(sc.trailer).forEach(u => push(u, false));
+    }
+    return out;
+  }
+  if (typeof window !== 'undefined') {
+    window.getUrlDedupKey = getUrlDedupKey;
+    window.classifyExternalUrl = classifyScenarioExternalUrl;
+    window.collectScenarioLinks = collectScenarioLinksNormalized;
+  }
+  if (typeof classifyExternalUrl === 'function') classifyExternalUrl = classifyScenarioExternalUrl;
+  if (typeof collectScenarioLinks === 'function') collectScenarioLinks = collectScenarioLinksNormalized;
+
   function renderScenarioCardHtml(sc) {
     const postBadge = (typeof formatScenarioPostedBadge === 'function')
       ? formatScenarioPostedBadge(sc)
@@ -256,8 +331,8 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const thumbHtml = mainThumb
       ? `${useBlurBg ? `<img ${blurBgAttr(mainThumb)} class="thumb-blur-bg" loading="lazy" decoding="async" alt="" aria-hidden="true">` : ''}<img ${coverImgAttr(mainThumb)} class="scenario-card-thumb${sc.spoilerBlur ? ' is-spoiler-blurred' : ''}" style="${cardThumbStyle(sc)}" loading="lazy" decoding="async" alt="">`
       : '<div class="scenario-card-thumb-placeholder">📁</div>';
-    const links = collectScenarioLinks(sc).slice(0, 3);
-    const linksHtml = links.length ? `<div class="sc-links-row">${links.map(lk => `<a href="${escapeHTML(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn">${escapeHTML(lk.icon)} ${escapeHTML(lk.label)}</a>`).join('')}</div>` : '';
+    const links = collectScenarioLinksNormalized(sc, { cardOnly: true }).slice(0, 3);
+    const linksHtml = links.length ? `<div class="sc-links-row">${links.map(lk => `<a href="${escapeHTML(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn" title="${escapeHTML(lk.url)}">${escapeHTML(lk.icon)} ${escapeHTML(lk.label)}</a>`).join('')}</div>` : '';
     const sid = escapeHTML(sc.id);
     const isSel = selectedScenarioIds.has(String(sc.id));
     const csInfo = (window.CloudSync && CloudSync.getScenarioCacheStatus)
@@ -307,7 +382,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     return `<tr data-sid="${sid}" data-scenario-id="${sid}" class="${isSel ? 'is-selected' : ''}">
       <td class="db-sel-td"><label class="db-sel-label-tbl" title="複数選択（Shift+クリックで範囲選択）"><input type="checkbox" class="db-sel-chk" data-sel-id="${sid}"${isSel ? ' checked' : ''} aria-label="${escapeHTML(sc.title || 'シナリオ')}を選択"></label></td>
       <td>${(() => { const m0 = getScenarioThumbSlots(sc)[0] || ''; return m0 ? `<img ${coverImgAttr(m0)} class="db-thumb" loading="lazy" decoding="async">` : '<div class="db-thumb-placeholder">📁</div>'; })()}</td>
-      <td class="db-title"><span class="fav-star${sc.favorite ? ' on' : ''}" data-act="fav" data-id="${sid}" role="button" tabindex="0" aria-pressed="${!!sc.favorite}" title="${sc.favorite ? 'お気に入りを解除' : 'お気に入りに追加'}">${sc.favorite ? '★' : '☆'}</span>${cacheIconHtml}${psBadge}${escapeHTML(sc.title)}${authorRowHtml}${safeUrl(sc.shopUrl) ? `<br><a href="${escapeHTML(safeUrl(sc.shopUrl))}" target="_blank" rel="noopener noreferrer" style="font-size:0.75rem; color:var(--dc-accent); font-weight:normal;">🔗 ショップ</a>` : ''}</td>
+      <td class="db-title"><span class="fav-star${sc.favorite ? ' on' : ''}" data-act="fav" data-id="${sid}" role="button" tabindex="0" aria-pressed="${!!sc.favorite}" title="${sc.favorite ? 'お気に入りを解除' : 'お気に入りに追加'}">${sc.favorite ? '★' : '☆'}</span>${cacheIconHtml}${psBadge}${escapeHTML(sc.title)}${authorRowHtml}${safeUrl(sc.shopUrl) ? `<br><a href="${escapeHTML(safeUrl(sc.shopUrl))}" target="_blank" rel="noopener noreferrer" title="${escapeHTML(safeUrl(sc.shopUrl))}" style="font-size:0.75rem; color:var(--dc-accent); font-weight:normal;">🔗 ショップ</a>` : ''}</td>
       <td>${escapeHTML(sysLine || '-')}</td><td><span${pplLine ? ` title="${escapeHTML(pplLine)}"` : ''}>${escapeHTML(pplCard || '-')}</span> / <span${timeLine ? ` title="${escapeHTML(timeLine)}"` : ''}>${escapeHTML(timeCard || '-')}</span></td>
       <td>${postBadge.isPosted ? `<span class="badge badge-posted badge-click" data-act="status" data-id="${sid}" title="${escapeHTML(postBadge.title)}">${escapeHTML(postBadge.text)}</span>` : `<span class="badge badge-unposted badge-click" data-act="status" data-id="${sid}" title="${escapeHTML(postBadge.title)}">${escapeHTML(postBadge.text)}</span>`}</td>
       <td><div class="db-ch-list">${pTags || '-'}</div></td>
@@ -586,7 +661,7 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       .forEach(el => el.classList.remove('is-dragging', 'merge-drop-target'));
   }
   function normSourcePath(p) {
-    return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    return String(p || '').normalize('NFKC').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
   }
   function isAncestorPath(parentPath, childPath) {
     const a = normSourcePath(parentPath), b = normSourcePath(childPath);
@@ -595,16 +670,24 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
 
   function mergeIntoScenario(src, dst) {
     if (!src || !dst || src === dst) return;
-    const strFields = ['author', 'system', 'playerCount', 'playTime', 'reqSkills', 'recSkills', 'semiRecSkills', 'lostRate', 'aftereffect', 'shopUrl', 'imageUrl', 'trailer', 'autoReply', 'playStatus', 'sourcePath'];
+    const strFields = ['author', 'system', 'playerCount', 'playTime', 'reqSkills', 'recSkills', 'semiRecSkills', 'lostRate', 'aftereffect', 'shopUrl', 'imageUrl', 'trailer', 'synopsis', 'summaryFreeText', 'autoReply', 'playStatus', 'sourcePath'];
     strFields.forEach(f => { if (!String(dst[f] || '').trim() && String(src[f] || '').trim()) dst[f] = src[f]; });
-    if (src.sourcePath && dst.sourcePath && isAncestorPath(src.sourcePath, dst.sourcePath)) {
+    const isRealPath = typeof window.isRealLocalSourcePath === 'function' ? window.isRealLocalSourcePath : () => false;
+    if (src.sourcePath && (!dst.sourcePath || (isRealPath(src.sourcePath) && !isRealPath(dst.sourcePath)) || isAncestorPath(src.sourcePath, dst.sourcePath))) {
       dst.sourcePath = src.sourcePath;
+    }
+    if ((!Array.isArray(dst.customSpecs) || !dst.customSpecs.length) && Array.isArray(src.customSpecs) && src.customSpecs.length) {
+      dst.customSpecs = JSON.parse(JSON.stringify(src.customSpecs));
     }
     const srcTs = Number(src.updatedAt) || 0, dstTs = Number(dst.updatedAt) || 0;
     if (srcTs > dstTs) dst.updatedAt = srcTs;
     if (String(src.notes || '').trim()) {
       if (!String(dst.notes || '').trim()) dst.notes = src.notes;
       else if (!dst.notes.includes(src.notes)) dst.notes = dst.notes.trim() + '\n\n' + src.notes.trim();
+    }
+    if (String(src.memo || '').trim()) {
+      if (!String(dst.memo || '').trim()) dst.memo = src.memo;
+      else if (!dst.memo.includes(src.memo)) dst.memo = dst.memo.trim() + '\n' + src.memo.trim();
     }
     dst.favorite = !!(dst.favorite || src.favorite);
     dst.tags = [...new Set([...(dst.tags || []), ...(src.tags || [])])];
@@ -828,7 +911,43 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     else if (act === 'delete') bulkDeleteSelected().catch(er => { logSoft('bulkDelete', er); toast('❌ 削除に失敗しました'); });
   });
 
-  function diagnoseScenariosCleanup() {
+  async function buildScenarioPathExistsMapAsync(scenarios) {
+    const paths = new Set();
+    const collectP = p => {
+      const s = String(p || '').trim();
+      if (s && !/^(?:cloud-asset:|idb-asset:|doc-text:|missing-doc:|zipview:|https?:|data:|blob:)/i.test(s)) paths.add(s);
+    };
+    (scenarios || []).forEach(sc => {
+      if (!sc) return;
+      collectP(sc.sourcePath);
+      if (!sc.sourcePath && Array.isArray(sc.docs) && sc.docs[0] && sc.docs[0].path) {
+        const i = Math.max(sc.docs[0].path.lastIndexOf('/'), sc.docs[0].path.lastIndexOf('\\'));
+        if (i > 0) collectP(sc.docs[0].path.slice(0, i));
+      }
+      if (!sc.sourcePath && window.CCF && typeof CCF.readProject === 'function') {
+        try {
+          const prj = CCF.readProject(String(sc.id));
+          const r = prj && Array.isArray(prj.refs) ? prj.refs.find(x => x && x.path) : null;
+          if (r && r.path) {
+            const i = Math.max(r.path.lastIndexOf('/'), r.path.lastIndexOf('\\'));
+            if (i > 0) collectP(r.path.slice(0, i));
+          }
+        } catch (_) { }
+      }
+    });
+    const out = new Map();
+    const list = [...paths];
+    if (!list.length) return out;
+    const res = await shellPathsExistsBatch(list);
+    list.forEach(p => {
+      const v = !!(res && res[p]);
+      out.set(p, v);
+      out.set(normSourcePath(p), v);
+    });
+    return out;
+  }
+
+  function diagnoseScenariosCleanup(opts) {
     const M = window.CCFModel;
     const dnd = window.CCF && CCF.dnd;
     const list = (appState.scenarios || []).slice();
@@ -979,17 +1098,32 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         }
       }
       const normK = normMatch(cleanT || sc.title);
-      metaMap.set(String(sc.id), { sc, cleanT, system: parsed.system, normK, path: effPath, rawPath: effRawPath, isSubTitle, isBoiler, boilerTargetTitle });
+      const existsMap = opts && opts.existsMap;
+      const pathExists = (() => {
+        if (!effRawPath || !effPath) return false;
+        if (existsMap instanceof Map) {
+          if (existsMap.has(effRawPath)) return !!existsMap.get(effRawPath);
+          if (existsMap.has(effPath)) return !!existsMap.get(effPath);
+        }
+        if (typeof window.isRealLocalSourcePath === 'function') {
+          return window.isRealLocalSourcePath(effRawPath, opts);
+        }
+        if (typeof fs !== 'undefined' && fs && typeof fs.existsSync === 'function') {
+          try { return !!fs.existsSync(effRawPath); } catch (_) { return false; }
+        }
+        return false;
+      })();
+      metaMap.set(String(sc.id), { sc, cleanT, system: parsed.system, normK, path: effPath, rawPath: effRawPath, pathExists, isSubTitle, isBoiler, boilerTargetTitle });
     });
 
-    // 独立フォルダ同士（双方が有効な sourcePath を持ち親子関係にない）の誤統合を防止するガード付き union
+    // 独立フォルダ同士（双方がこのPC上に実在し親子関係にない）の誤統合を防止するガード付き union
     const isParentChildPath = (pa, pb) => !!(pa && pb && pa !== pb && (pb.startsWith(pa + '/') || pa.startsWith(pb + '/')));
     const areIndependentPaths = (pa, pb) => !!(pa && pb && pa !== pb && !isParentChildPath(pa, pb));
     const compPaths = new Map();
     cands.forEach(sc => {
       const id = String(sc.id);
-      const p = metaMap.get(id).path;
-      compPaths.set(id, p ? [p] : []);
+      const m = metaMap.get(id);
+      compPaths.set(id, (m && m.path && m.pathExists) ? [m.path] : []);
     });
     const canUnionSafely = (a, b) => {
       const ra = find(a), rb = find(b);
@@ -1028,6 +1162,52 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
         for (let j = i + 1; j < ids.length; j++) safeUnion(ids[i], ids[j]);
       }
     });
+
+    // ①-b サブタイトル省略・付加の表記ゆれ（3文字以上のタイトル直後に明確なサブタイトル区切り文字が続く場合。実在独立フォルダ・異URLは保護）
+    if (!(opts && opts.includeSubtitleVariants === false) && typeof window.areSubtitleVariantTitles === 'function') {
+      const subElig = cands.filter(sc => {
+        const m = metaMap.get(String(sc.id));
+        return m && !m.isSubTitle && !m.isBoiler && m.normK;
+      });
+      const subEdges = [];
+      const longByShort = new Map();
+      const canPairUrl = (scA, scB) => {
+        const uA = getUrlDedupKey(scA && scA.shopUrl);
+        const uB = getUrlDedupKey(scB && scB.shopUrl);
+        return !(uA && uB && uA !== uB);
+      };
+      for (let i = 0; i < subElig.length; i++) {
+        const a = subElig[i], idA = String(a.id), mA = metaMap.get(idA);
+        for (let j = i + 1; j < subElig.length; j++) {
+          const b = subElig[j], idB = String(b.id), mB = metaMap.get(idB);
+          if (find(idA) === find(idB)) continue;
+          if (!window.areSubtitleVariantTitles(a.title, b.title)) continue;
+          if (!canUnionSafely(idA, idB) || !canPairUrl(a, b)) continue;
+          subEdges.push([idA, idB]);
+          const [shortId, longId] = mA.normK.length < mB.normK.length ? [idA, idB] : [idB, idA];
+          if (!longByShort.has(shortId)) longByShort.set(shortId, []);
+          longByShort.get(shortId).push(longId);
+        }
+      }
+      const ambiguousShortIds = new Set();
+      longByShort.forEach((longIds, shortId) => {
+        for (let i = 0; i < longIds.length; i++) {
+          for (let j = i + 1; j < longIds.length; j++) {
+            const li = metaMap.get(longIds[i]), lj = metaMap.get(longIds[j]);
+            if (li && lj && li.normK !== lj.normK && (!canUnionSafely(longIds[i], longIds[j]) || !canPairUrl(li.sc, lj.sc))) {
+              ambiguousShortIds.add(shortId);
+              return;
+            }
+          }
+        }
+      });
+      subEdges.forEach(([idA, idB]) => {
+        const mA = metaMap.get(idA), mB = metaMap.get(idB);
+        const shortId = mA.normK.length < mB.normK.length ? idA : idB;
+        if (ambiguousShortIds.has(shortId)) return;
+        safeUnion(idA, idB);
+      });
+    }
 
     // ② sourcePath の親子包含（親シナリオ A の配下にある子・孫サブフォルダカード B を回収）
     const withPath = cands.filter(s => metaMap.get(String(s.id)).path);
@@ -1450,7 +1630,8 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       const assetDiag = (window.CCF && CCF.assets && typeof CCF.assets.cleanupAllScenarioAssets === 'function')
         ? CCF.assets.cleanupAllScenarioAssets({ silentProjectCleanup: true })
         : { fixedScenarios: 0, removedDupRefs: 0, removedDupImgs: 0, movedDocs: 0 };
-      const diag = diagnoseScenariosCleanup();
+      const existsMap = await buildScenarioPathExistsMapAsync(appState.scenarios || []);
+      const diag = diagnoseScenariosCleanup({ existsMap, includeSubtitleVariants: true });
       const brokenAssetList = (window.CCF && CCF.assets && typeof CCF.assets.diagnoseBrokenAssetsAsync === 'function')
         ? await CCF.assets.diagnoseBrokenAssetsAsync(appState.scenarios || [], { excludeIds: new Set((diag.deleteList || []).map(s => String(s.id))) })
         : [];
@@ -1620,7 +1801,8 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   }
 
   async function runSilentScenarioAutoCleanup() {
-    const diag = diagnoseScenariosCleanup();
+    const existsMap = await buildScenarioPathExistsMapAsync(appState.scenarios || []);
+    const diag = diagnoseScenariosCleanup({ existsMap, includeSubtitleVariants: false });
     const { renameList, mergeGroups, deleteList } = diag;
     if (!renameList.length && !mergeGroups.length && !deleteList.length) return 0;
     const needIds = new Set();
@@ -1784,17 +1966,33 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
   }
   function buildScenarioLookup() {
     const byPath = new Map(), byTitle = new Map();
-    const normKey = t => (window.CCF && CCF.dnd && CCF.dnd.normalizeForMatch) ? CCF.dnd.normalizeForMatch(t) : String(t || '').trim().toLowerCase();
+    const normKey = t => (typeof window.getScenarioDedupKey === 'function')
+      ? window.getScenarioDedupKey(t)
+      : ((window.CCF && CCF.dnd && CCF.dnd.normalizeForMatch) ? CCF.dnd.normalizeForMatch(t) : String(t || '').normalize('NFKC').trim().toLowerCase());
+    const addTitle = (k, s) => {
+      if (!k || !s) return;
+      if (!byTitle.has(k)) byTitle.set(k, []);
+      const arr = byTitle.get(k);
+      if (!arr.includes(s)) arr.push(s);
+    };
     appState.scenarios.forEach(s => {
       if (!s) return;
       if (s.sourcePath) {
         const pk = normScenarioSourcePath(s.sourcePath);
-        if (pk) byPath.set(pk, s);
+        if (pk && !byPath.has(pk)) byPath.set(pk, s);
       }
-      const k = normKey(s.title);
-      if (k && !byTitle.has(k)) byTitle.set(k, s);
+      addTitle(normKey(s.title), s);
     });
-    return { byPath, byTitle, normKey };
+    const findByTitle = (title, srcPath) => {
+      const k = normKey(title);
+      if (!k) return null;
+      const arr = byTitle.get(k) || [];
+      const isIndep = typeof window.areIndependentSourcePaths === 'function' ? window.areIndependentSourcePaths : () => false;
+      const isReal = typeof window.isRealLocalSourcePath === 'function' ? window.isRealLocalSourcePath : () => false;
+      const hits = arr.filter(s => !srcPath || !isIndep(s, { sourcePath: srcPath }));
+      return hits.find(s => !isReal(s.sourcePath)) || hits[0] || null;
+    };
+    return { byPath, byTitle, addTitle, findByTitle, normKey };
   }
 
   function getShellIpc() {
@@ -2131,9 +2329,12 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const lookup = opts && opts.lookup;
     const pathKey = normScenarioSourcePath(dirPath);
     const titleKey = lookup ? lookup.normKey(title) : '';
+    const isIndep = typeof window.areIndependentSourcePaths === 'function' ? window.areIndependentSourcePaths : () => false;
     let sc = lookup
-      ? ((pathKey && lookup.byPath.get(pathKey)) || (titleKey ? lookup.byTitle.get(titleKey) : null))
-      : appState.scenarios.find(s => (s.sourcePath && normScenarioSourcePath(s.sourcePath) === pathKey) || titlesSame(s.title, title));
+      ? ((pathKey && lookup.byPath.get(pathKey)) || lookup.findByTitle(title, dirPath))
+      : (appState.scenarios.find(s => s.sourcePath && normScenarioSourcePath(s.sourcePath) === pathKey)
+        || appState.scenarios.find(s => titlesSame(s.title, title) && !isIndep(s, { sourcePath: dirPath }))
+        || null);
     const isNew = !sc;
     if (!sc) {
       sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], sourcePath: dirPath, _detailHydrated: true };
@@ -2141,13 +2342,13 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       if (lookup) {
         lookup.byPath.set(pathKey, sc);
-        if (titleKey) lookup.byTitle.set(titleKey, sc);
+        if (titleKey) lookup.addTitle(titleKey, sc);
       }
     } else {
       if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
         await window.ensureScenarioHydrated(sc.id);
       }
-      if (!sc.sourcePath || isAncestorPath(dirPath, sc.sourcePath)) {
+      if (!sc.sourcePath || isAncestorPath(dirPath, sc.sourcePath) || (typeof window.isRealLocalSourcePath === 'function' && !window.isRealLocalSourcePath(sc.sourcePath))) {
         sc.sourcePath = dirPath;
         if (lookup) lookup.byPath.set(pathKey, sc);
       }
@@ -2323,9 +2524,12 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
     const lookup = opts && opts.lookup;
     const pathKey = fp ? normScenarioSourcePath(fp) : '';
     const titleKey = lookup ? lookup.normKey(title) : '';
+    const isIndep = typeof window.areIndependentSourcePaths === 'function' ? window.areIndependentSourcePaths : () => false;
     let sc = lookup
-      ? ((pathKey && lookup.byPath.get(pathKey)) || (titleKey ? lookup.byTitle.get(titleKey) : null))
-      : appState.scenarios.find(s => (fp && s.sourcePath && normScenarioSourcePath(s.sourcePath) === pathKey) || titlesSame(s.title, title));
+      ? ((pathKey && lookup.byPath.get(pathKey)) || lookup.findByTitle(title, fp))
+      : ((fp && appState.scenarios.find(s => s.sourcePath && normScenarioSourcePath(s.sourcePath) === pathKey))
+        || appState.scenarios.find(s => titlesSame(s.title, title) && (!fp || !isIndep(s, { sourcePath: fp })))
+        || null);
     const isNew = !sc;
     if (!sc) {
       sc = { id: uid(), title, system: inheritedSystem, playerCount: inheritedMeta.playerCount, lostRate: inheritedMeta.lostRate, postedChannels: [], postedInfo: {}, tags: [], imageCategories: [...DEFAULT_SCENARIO_CATS], sourcePath: fp || '', _detailHydrated: true };
@@ -2333,13 +2537,13 @@ const PAGE_NAMES = { databaseTab: '🏠 ホーム', postTab: '📝 Discord投稿
       if (typeof window.markScenarioDirty === 'function') window.markScenarioDirty(sc.id);
       if (lookup) {
         if (pathKey) lookup.byPath.set(pathKey, sc);
-        if (titleKey) lookup.byTitle.set(titleKey, sc);
+        if (titleKey) lookup.addTitle(titleKey, sc);
       }
     } else {
       if (sc._detailHydrated === false && typeof window.ensureScenarioHydrated === 'function') {
         await window.ensureScenarioHydrated(sc.id);
       }
-      if (fp && !sc.sourcePath) {
+      if (fp && (!sc.sourcePath || (typeof window.isRealLocalSourcePath === 'function' && !window.isRealLocalSourcePath(sc.sourcePath)))) {
         sc.sourcePath = fp;
         if (lookup && pathKey) lookup.byPath.set(pathKey, sc);
       }
@@ -4623,7 +4827,7 @@ function goEditScenario(id) {   // 📝 編集：そのシナリオを選択し�
             <div><b>人数 / 時間:</b> ${E((typeof getScenarioSpecFirstLine === 'function' ? getScenarioSpecFirstLine(sc, 'playerCount') : String(sc.playerCount || '').split(/\r?\n/)[0].trim()) || '-')} / ${E((typeof getScenarioSpecFirstLine === 'function' ? getScenarioSpecFirstLine(sc, 'playTime') : String(sc.playTime || '').split(/\r?\n/)[0].trim()) || '-')}</div>
             <div><b>必須/推奨技能:</b> ${E([(typeof getScenarioSpecFirstLine === 'function' ? getScenarioSpecFirstLine(sc, 'reqSkills') : String(sc.reqSkills || '').split(/\r?\n/)[0].trim()), (typeof getScenarioSpecFirstLine === 'function' ? getScenarioSpecFirstLine(sc, 'recSkills') : String(sc.recSkills || '').split(/\r?\n/)[0].trim())].filter(Boolean).join(' / ') || '-')}</div>
             <div class="mr-card-badges" style="margin-top:6px;">${(sc.tags || []).map(t => `<span class="scenario-badge">#${E(t)}</span>`).join('')}</div>
-            ${links.length ? `<div class="sc-links-row" style="margin-top:8px;">${links.map(lk => `<a href="${E(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn">${E(lk.icon)} ${E(lk.label)}</a>`).join('')}</div>` : ''}
+            ${links.length ? `<div class="sc-links-row" style="margin-top:8px;">${links.map(lk => `<a href="${E(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn" title="${E(lk.url)}">${E(lk.icon)} ${E(lk.label)}</a>`).join('')}</div>` : ''}
           </div>
         </div>
       `;

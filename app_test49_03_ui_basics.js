@@ -340,7 +340,7 @@
     if (typeof blockOrder !== 'undefined' && Array.isArray(blockOrder)) {
       blockOrder.forEach(b => {
         if (b && b.type === 'summary_container' && Array.isArray(b.items)) {
-          b.items.forEach(it => { if (it && it.keyName && it.keyName.trim()) keys.add(it.keyName.trim()); });
+          b.items.forEach(it => { if (it && it.keyName && it.keyName.trim()) keys.add(String(it.keyName)); });
         }
       });
     }
@@ -362,11 +362,12 @@
 
   function matchSummaryItemLineForPreview(content, knownPrefixes) {
     const s = String(content == null ? '' : content);
-    if (!s || /^[ \u3000\t]/.test(s) || /^:link:|^https?:\/\//i.test(s)) return null;
+    if (!s || /^:link:|^https?:\/\//i.test(s)) return null;
     for (let i = 0; i < knownPrefixes.length; i++) {
       const p = knownPrefixes[i];
       if (s.startsWith(p)) return { label: p, val: s.slice(p.length) };
     }
+    if (/^[ \u3000\t]/.test(s)) return null;
     const m = s.match(/^((?:[・❖●○■□◆◇]\s*)?(?:【[^】\n]{1,20}】[:：]?|[^\s:：【】「」『』（）()#*>`\n]{1,15}：))(.*)$/);
     if (m) return { label: m[1], val: m[2] };
     return null;
@@ -486,7 +487,8 @@ function mdToHtml(text) {   // プレビュー用の簡易Markdown（見出し�
   function getSumValFromBlock(key) {
     const sumBlock = blockOrder.find(b => b.type === 'summary_container');
     if (!sumBlock) return "";
-    const item = sumBlock.items.find(i => i.keyName === key);
+    const fKey = (typeof FLAT_MAP !== 'undefined' && FLAT_MAP[key]) ? FLAT_MAP[key] : null;
+    const item = sumBlock.items.find(i => i && ((fKey && i.field === fKey) || i.keyName === key || String(i.keyName || '').trim() === key));
     return item ? item.val : "";
   }
 

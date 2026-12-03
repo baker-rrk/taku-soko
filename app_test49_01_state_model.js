@@ -802,7 +802,11 @@ console.info('Discord forum tool', APP_VERSION);
   // ===== 検索・一覧表示用の派生値（deriveFlat で作り直す）。title/shopUrl/trailer/tags/autoReply はブロック外の本体データ。 =====
   const FLAT_FIELDS = Object.values(FLAT_MAP);
   const FIELD_LABEL = Object.fromEntries(Object.entries(FLAT_MAP).map(([k, f]) => [f, k]));
-  const findSummaryItem = (sum, f) => sum && Array.isArray(sum.items) && sum.items.find(i => i && (i.field === f || FLAT_MAP[i.keyName] === f || i.keyName === FIELD_LABEL[f]));
+  const findSummaryItem = (sum, f) => sum && Array.isArray(sum.items) && sum.items.find(i => {
+    if (!i) return false;
+    const tk = String(i.keyName || '').trim();
+    return i.field === f || FLAT_MAP[tk] === f || tk === FIELD_LABEL[f];
+  });
   function firstLineText(val) {
     return String(val == null ? '' : val).split(/\r?\n/)[0].trim();
   }
@@ -811,7 +815,8 @@ console.info('Discord forum tool', APP_VERSION);
     const sum = blocks.find(b => b && b.type === 'summary_container' && Array.isArray(b.items));
     if (!sum) return null;
     if (customId || customLabel) {
-      return sum.items.find(i => i && ((customId && i.customId === customId) || (customLabel && i.keyName === customLabel))) || null;
+      const tLbl = customLabel ? String(customLabel).trim() : '';
+      return sum.items.find(i => i && ((customId && i.customId === customId) || (customLabel && (i.keyName === customLabel || (tLbl && String(i.keyName || '').trim() === tLbl))))) || null;
     }
     return findSummaryItem(sum, f) || null;
   }
@@ -987,7 +992,7 @@ console.info('Discord forum tool', APP_VERSION);
     (blocks || []).forEach(b => {
       if (!b || b.type !== 'summary_container' || !Array.isArray(b.items)) return;
       const used = new Set(b.items.map(i => i && i.field).filter(Boolean));
-      b.items.forEach(it => { const f = it && FLAT_MAP[it.keyName]; if (it && !it.field && f && !used.has(f)) { it.field = f; used.add(f); } });
+      b.items.forEach(it => { const f = it && FLAT_MAP[String(it.keyName || '').trim()]; if (it && !it.field && f && !used.has(f)) { it.field = f; used.add(f); } });
     });
   }
   function syncPublicAndFullBlocks(sc) {
@@ -1004,10 +1009,11 @@ console.info('Discord forum tool', APP_VERSION);
       if (fullSum && pubSum) {
         pubSum.items.forEach(pIt => {
           if (!pIt) return;
-          const f = pIt.field || FLAT_MAP[pIt.keyName];
+          const f = pIt.field || FLAT_MAP[String(pIt.keyName || '').trim()];
+          const pKeyTrim = pIt.keyName ? String(pIt.keyName).trim() : '';
           const match = f
             ? findSummaryItem(fullSum, f)
-            : fullSum.items.find(x => x && ((pIt.customId && x.customId === pIt.customId) || (pIt.keyName && x.keyName === pIt.keyName)));
+            : fullSum.items.find(x => x && ((pIt.customId && x.customId === pIt.customId) || (pIt.keyName && (x.keyName === pIt.keyName || (pKeyTrim && String(x.keyName || '').trim() === pKeyTrim)))));
           if (!match) {
             fullSum.items.push({ ...pIt });
           } else if (pIt.val && (!match.val || (/\r?\n/.test(pIt.val) && !/\r?\n/.test(match.val) && firstLineText(pIt.val) === firstLineText(match.val)))) {
@@ -1054,7 +1060,8 @@ console.info('Discord forum tool', APP_VERSION);
         sc.customSpecs.forEach(cs => {
           if (!cs || !cs.id) return;
           const v = getScenarioSpecFullVal(sc, '', cs);
-          const it = sum.items.find(i => i && (i.customId === cs.id || (!i.field && !FLAT_MAP[i.keyName] && i.keyName === cs.label)));
+          const csTrim = String(cs.label || '').trim();
+          const it = sum.items.find(i => i && (i.customId === cs.id || (!i.field && !FLAT_MAP[String(i.keyName || '').trim()] && (i.keyName === cs.label || (csTrim && String(i.keyName || '').trim() === csTrim)))));
           if (it) { it.keyName = _s(cs.label || it.keyName); it.val = v; it.customId = cs.id; }
           else if (create && (cs.label || v)) sum.items.push({ keyName: _s(cs.label || '項目'), val: v, customId: cs.id });
         });
@@ -1103,15 +1110,16 @@ console.info('Discord forum tool', APP_VERSION);
       if (!Array.isArray(sc.customSpecs)) sc.customSpecs = [];
       const nextCustom = [];
       sum.items.forEach((it, idx) => {
-        if (!it || it.field || FLAT_MAP[it.keyName]) return;
-        const lbl = _s(it.keyName).trim();
+        if (!it || it.field || FLAT_MAP[String(it.keyName || '').trim()]) return;
+        const rawLbl = _s(it.keyName);
+        const lbl = rawLbl.trim();
         const val = _s(it.val);
         if (!lbl && !val.trim() && !it.customId) return;
         let cid = _s(it.customId).trim();
-        let existing = sc.customSpecs.find(c => c && ((cid && c.id === cid) || (!cid && c.label === lbl)));
+        let existing = sc.customSpecs.find(c => c && ((cid && c.id === cid) || (!cid && String(c.label || '').trim() === lbl)));
         if (!cid) cid = (existing && existing.id) || ('cs_' + (idx + 1) + '_' + Math.random().toString(36).slice(2, 6));
         it.customId = cid;
-        nextCustom.push({ id: cid, label: lbl || (existing && existing.label) || '項目', value: val });
+        nextCustom.push({ id: cid, label: lbl ? rawLbl : ((existing && existing.label) || '項目'), value: val });
       });
       sc.customSpecs = nextCustom;
     }

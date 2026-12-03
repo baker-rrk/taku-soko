@@ -202,20 +202,21 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       const customs = ensureCustomSpecs(sc);
       sum.items.forEach((it, idx) => {
         if (!it) return;
-        const f = it.field || (typeof FLAT_MAP !== 'undefined' && FLAT_MAP[it.keyName]);
+        const f = it.field || (typeof FLAT_MAP !== 'undefined' && FLAT_MAP[String(it.keyName || '').trim()]);
         if (f && STD_SPEC_LABELS[f]) {
           const full = specFullVal(sc, f);
           if (full) { sc[f] = full; it.val = full; }
           it.field = f;
         } else {
-          const lbl = String(it.keyName || '').trim();
+          const rawLbl = String(it.keyName || '');
+          const lbl = rawLbl.trim();
           const val = String(it.val || '');
           if (!lbl && !val.trim() && !it.customId) return;
-          let cs = customs.find(c => c && ((it.customId && c.id === it.customId) || (!it.customId && c.label === lbl)));
+          let cs = customs.find(c => c && ((it.customId && c.id === it.customId) || (!it.customId && String(c.label || '').trim() === lbl)));
           if (!cs) {
             const cid = it.customId || ('cs_' + (idx + 1) + '_' + Math.random().toString(36).slice(2, 6));
             it.customId = cid;
-            cs = { id: cid, label: lbl || '項目', value: val };
+            cs = { id: cid, label: lbl ? rawLbl : '項目', value: val };
             customs.push(cs);
           } else {
             it.customId = cs.id;
@@ -504,7 +505,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
       + `<div class="sd-spec-cell sd-spec-item is-fixed"><dt>プレイ状況</dt><dd><select data-sd-field="playStatus" class="sd-inline-select">${psOpts}</select></dd></div>`
       + (isCreate
         ? `<div class="sd-spec-cell sd-spec-item is-fixed sd-spec-shopurl"><dt>ショップURL</dt><dd><input type="url" class="sd-inline-input" data-sd-inline="shopUrl" data-orig-val="${E(sc.shopUrl || '')}" value="${E(sc.shopUrl || '')}" placeholder="https://booth.pm/..."></dd></div>`
-        : ((safeUrl(sc.shopUrl) ? `<div class="sd-spec-cell sd-spec-item is-fixed"><dt>ショップ</dt><dd><a href="${E(safeUrl(sc.shopUrl))}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-text);">🔗 ショップを開く</a></dd></div>` : '')
+        : ((safeUrl(sc.shopUrl) ? `<div class="sd-spec-cell sd-spec-item is-fixed"><dt>ショップ</dt><dd><a href="${E(safeUrl(sc.shopUrl))}" target="_blank" rel="noopener noreferrer" title="${E(safeUrl(sc.shopUrl))}" style="color:var(--accent-text);">🔗 ショップを開く</a></dd></div>` : '')
           + `<div class="sd-spec-cell sd-spec-item is-fixed"><dt>投稿状況</dt><dd${postDet.title ? ` title="${E(postDet.title)}"` : ''}>${E(postDet.text)}</dd></div>`));
     const sumFreeText = String((summaryBlock && summaryBlock.freeText) || '');
     const sumFreeTextHtml = (sumFreeText.trim() || sdEditFreeText)
@@ -524,8 +525,10 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
             : `<div class="sd-story">${linkifyTextHtml(sumFreeText)}</div>`}
         </div>`
       : '';
-    const links = collectScenarioLinks(sc);
-    const linksHtml = links.length ? `<div class="sd-link-bar">${links.map(lk => `<a href="${E(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn">${E(lk.icon)} ${E(lk.label)}</a>`).join('')}</div>` : '';
+    const links = (typeof window !== 'undefined' && typeof window.collectScenarioLinks === 'function')
+      ? window.collectScenarioLinks(sc)
+      : collectScenarioLinks(sc);
+    const linksHtml = links.length ? `<div class="sd-link-bar">${links.map(lk => `<a href="${E(lk.url)}" target="_blank" rel="noopener noreferrer" class="sc-link-btn" title="${E(lk.url)}">${E(lk.icon)} ${E(lk.label)}</a>`).join('')}</div>` : '';
     const imgTag = it => {
       const tag = sdAssetImgTag(it, '', `data-sd-zoom="${E(it.name)}" alt="${E(it.name)}" title="${E(it.name)}（クリックで拡大）" style="cursor:pointer;" loading="lazy"`);
       return tag || `<div class="sd-more" title="${E(it.name)}">🖼️ ${E(it.name)}</div>`;
@@ -1109,7 +1112,8 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         if (!Array.isArray(arr)) return;
         const sum = arr.find(b => b && b.type === 'summary_container' && Array.isArray(b.items));
         if (!sum) return;
-        const it = sum.items.find(i => i && (i.customId === cid || i.keyName === cs.label));
+        const csTrim = cs && cs.label ? String(cs.label).trim() : '';
+        const it = sum.items.find(i => i && (i.customId === cid || (csTrim && String(i.keyName || '').trim() === csTrim)));
         if (it) it.val = nextFull;
       });
     }
@@ -1158,7 +1162,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
         if (!Array.isArray(arr)) return;
         const sum = arr.find(b => b && b.type === 'summary_container' && Array.isArray(b.items));
         if (!sum) return;
-        const it = sum.items.find(i => i && (i.field === field || (typeof FLAT_MAP !== 'undefined' && FLAT_MAP[i.keyName] === field) || i.keyName === STD_SPEC_LABELS[field]));
+        const it = sum.items.find(i => i && (i.field === field || (typeof FLAT_MAP !== 'undefined' && FLAT_MAP[String(i.keyName || '').trim()] === field) || String(i.keyName || '').trim() === STD_SPEC_LABELS[field]));
         if (it) it.val = nextFull;
       });
     } else {
@@ -1910,7 +1914,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
             if (!Array.isArray(arr)) return;
             const sum = arr.find(b => b && b.type === 'summary_container' && Array.isArray(b.items));
             if (!sum) return;
-            const it = sum.items.find(i => i && (i.field === 'system' || i.keyName === 'システム'));
+            const it = sum.items.find(i => i && (i.field === 'system' || String(i.keyName || '').trim() === 'システム'));
             if (it) it.val = nextFull;
           });
           syncScenarioBlocksAndPublic(sc);
@@ -2249,7 +2253,7 @@ let sdOpenSecs = new Set();   // 開いているアコーディオン（基本�
           sum.items = sum.items.filter(it => {
             if (!it) return false;
             if (isCustom) return it.customId !== cid;
-            return it.field !== key && it.keyName !== STD_SPEC_LABELS[key];
+            return it.field !== key && String(it.keyName || '').trim() !== STD_SPEC_LABELS[key];
           });
         });
         syncScenarioBlocksAndPublic(sc);

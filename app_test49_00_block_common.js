@@ -129,7 +129,7 @@ function mergeCcfRoomsList(baseRooms, incRooms) {
 const RE_TITLE_DUP_NUM_SUFFIX = /\s*[(（\[]\s*\d{1,2}\s*[)）\]]\s*$/;
 const RE_TITLE_DATE_SUFFIX = /[_\-\s ]*(?:20\d{2}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*日)?)?|\d{1,2}\s*月\s*\d{1,2}\s*日|20\d{2}[./\-]\d{1,2}(?:[./\-]\d{1,2})?|\d{4,8}\s*(?:更新|修正|改訂|版)|(?:更新|修正|改訂)\s*20\d{2})(?:版|更新|修正|改訂|分)?/gi;
 function cleanseScenarioTitleExtras(raw) {
-  let s = String(raw == null ? '' : raw).trim();   // 保存用タイトルはNFKCせず全角記号（！・？・～等）をそのまま維持する
+  let s = String(raw == null ? '' : raw).normalize('NFC').trim();   // 保存用タイトルはNFKCせず全角記号（！・？・～等）をそのまま維持する
   if (!s) return '';
   const orig = s;
   for (let i = 0; i < 3; i++) {
@@ -151,28 +151,69 @@ function getScenarioSourcePathKey(sc) {
   const p = sc && typeof sc === 'object' ? sc.sourcePath : sc;
   return String(p || '').normalize('NFKC').trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 }
-function areIndependentSourcePaths(scA, scB) {
+function isRealLocalSourcePath(scOrPath, opts) {
+  const raw = String(scOrPath && typeof scOrPath === 'object' ? scOrPath.sourcePath : scOrPath || '').trim();
+  if (!raw || /^(?:cloud-asset:|idb-asset:|doc-text:|missing-doc:|zipview:|https?:|data:|blob:)/i.test(raw)) return false;
+  const pk = getScenarioSourcePathKey(raw);
+  if (!pk) return false;
+  const existsMap = opts && opts.existsMap;
+  if (existsMap) {
+    if (existsMap instanceof Map) {
+      if (existsMap.has(raw)) return !!existsMap.get(raw);
+      if (existsMap.has(pk)) return !!existsMap.get(pk);
+    } else if (typeof existsMap === 'object') {
+      if (Object.prototype.hasOwnProperty.call(existsMap, raw)) return !!existsMap[raw];
+      if (Object.prototype.hasOwnProperty.call(existsMap, pk)) return !!existsMap[pk];
+    }
+  }
+  if (typeof fs !== 'undefined' && fs && typeof fs.existsSync === 'function') {
+    try { return !!fs.existsSync(raw); } catch (_) { return false; }
+  }
+  if (typeof require === 'function') {
+    try {
+      const nodeFs = require('fs');
+      if (nodeFs && typeof nodeFs.existsSync === 'function') return !!nodeFs.existsSync(raw);
+    } catch (_) { }
+  }
+  return false;
+}
+function areIndependentSourcePaths(scA, scB, opts) {
   const a = getScenarioSourcePathKey(scA);
   const b = getScenarioSourcePathKey(scB);
   if (!a || !b) return false;
   if (a === b) return false;
   if (b.startsWith(a + '/') || a.startsWith(b + '/')) return false;
-  return true;
+  return isRealLocalSourcePath(scA, opts) && isRealLocalSourcePath(scB, opts);
 }
 function normalizeShopUrlForDedup(sc) {
-  const u = sc && typeof sc === 'object' ? sc.shopUrl : '';
-  return String(u || '').trim().split(/[?#]/)[0].replace(/\/+$/, '').toLowerCase();
+  const raw = String(sc && typeof sc === 'object' ? sc.shopUrl : (typeof sc === 'string' ? sc : '') || '').trim();
+  if (!raw) return '';
+  if (typeof window !== 'undefined' && typeof window.getUrlDedupKey === 'function') {
+    return window.getUrlDedupKey(raw);
+  }
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+    const pathname = parsed.pathname || '/';
+    if (host === 'booth.pm' || /\.booth\.pm$/i.test(host)) {
+      const bm = /^(?:\/(?:ja|en|zh-cn|zh-tw|ko))?\/items\/(\d+)(?:\/|$)/i.exec(pathname);
+      if (bm) return 'booth:item:' + bm[1];
+    }
+    return (host + pathname.replace(/\/+$/, '')).toLowerCase();
+  } catch (_) {
+    return raw.split(/[?#]/)[0].replace(/^https?:\/\//i, '').replace(/^www\./i, '').replace(/\/+$/, '').toLowerCase();
+  }
 }
-function canAutoMergeScenarios(scA, scB) {
+function canAutoMergeScenarios(scA, scB, opts) {
   if (!scA || !scB || typeof scA !== 'object' || typeof scB !== 'object') return true;
-  if (areIndependentSourcePaths(scA, scB)) return false;
+  if (areIndependentSourcePaths(scA, scB, opts)) return false;
   const urlA = normalizeShopUrlForDedup(scA);
   const urlB = normalizeShopUrlForDedup(scB);
   if (urlA && urlB && urlA !== urlB) return false;
   return true;
 }
-function getScenarioDedupKey(sc) {
-  let s = String(typeof sc === 'string' ? sc : (sc && sc.title) || '').normalize('NFKC').trim();
+function cleanseTitleForSubtitleCheck(sc) {
+  let s = String(typeof sc === 'string' ? sc : (sc && sc.title) || '').normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
   if (!s) return '';
   // 先頭の記号（☆, ★, ●, ◆ 等）およびソート頭文字を除去
   const beforeLeadingSym = s;
@@ -195,8 +236,39 @@ function getScenarioDedupKey(sc) {
     if (s === prev) break;
   }
   if (!s.trim()) s = beforeTrailingEdition;
-  s = s.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
-  return s;
+  return s.trim();
+}
+function getScenarioDedupKey(sc) {
+  const s = cleanseTitleForSubtitleCheck(sc);
+  if (!s) return '';
+  return s.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+}
+const RE_SUBTITLE_SEP_CHAR = /[\s_～~〜\u2014\u2015\u2212\u2500\-：:（(【「]/;
+function areSubtitleVariantTitles(titleA, titleB) {
+  const cleanA = cleanseTitleForSubtitleCheck(titleA);
+  const cleanB = cleanseTitleForSubtitleCheck(titleB);
+  if (!cleanA || !cleanB) return false;
+  const keyA = cleanA.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+  const keyB = cleanB.replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+  if (!keyA || !keyB || keyA === keyB) return false;
+  const [shortKey, longClean, longKey] = keyA.length < keyB.length
+    ? [keyA, cleanB, keyB]
+    : [keyB, cleanA, keyA];
+  if (shortKey.length < 3 || !longKey.startsWith(shortKey)) return false;
+  for (let i = 1; i < longClean.length; i++) {
+    if (!RE_SUBTITLE_SEP_CHAR.test(longClean[i])) continue;
+    const prefixKey = longClean.slice(0, i).replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
+    if (prefixKey !== shortKey) continue;
+    const rest = longClean.slice(i);
+    const sepMatch = /^([\s_～~〜\u2014\u2015\u2212\u2500\-：:（(【「]+)/.exec(rest);
+    const sepLead = sepMatch ? sepMatch[1] : '';
+    const restBody = rest.slice(sepLead.length).replace(/[）)\]】」』~～〜\s]+$/, '').trim();
+    if (!restBody) continue;
+    if (/^[\s_]+$/.test(sepLead) && /^(?:が|を|に|は|も|へ)/.test(restBody)) continue;
+    if (/^(?:[2-9]|[1-9]\d+|ii|iii|iv|v|vi|vii|viii|ix|x|part\s*[2-9]\d*|vol\.?\s*[2-9]\d*|ep\.?\s*[2-9]\d*|#[2-9]\d*|第[2-9]\d*[話部章幕篇編]|続|続編|後編|下巻|完結編)$/i.test(restBody)) continue;
+    return true;
+  }
+  return false;
 }
 function mergeScenarioRecords(baseSc, incSc, opts) {
   const b = baseSc || {}, n = incSc || {};
@@ -305,6 +377,18 @@ function mergeScenarioRecords(baseSc, incSc, opts) {
     return out;
   };
 
+  const chosenSourcePath = (() => {
+    const pReal = isRealLocalSourcePath(primary.sourcePath, opts);
+    const sReal = isRealLocalSourcePath(secondary.sourcePath, opts);
+    if (pReal && !sReal) return primary.sourcePath;
+    if (sReal && !pReal) return secondary.sourcePath;
+    if (pReal && sReal) {
+      const pa = getScenarioSourcePathKey(primary.sourcePath);
+      const pb = getScenarioSourcePathKey(secondary.sourcePath);
+      if (pa && pb && pa.startsWith(pb + '/')) return secondary.sourcePath;
+    }
+    return primary.sourcePath || secondary.sourcePath || '';
+  })();
   const res = {
     ...(sTs > pTs ? primary : secondary),
     ...(sTs > pTs ? secondary : primary),
@@ -320,7 +404,7 @@ function mergeScenarioRecords(baseSc, incSc, opts) {
     notes: pickRich(primary.notes, secondary.notes),
     trailer: pickRich(primary.trailer, secondary.trailer),
     shopUrl: primary.shopUrl || secondary.shopUrl || '',
-    sourcePath: primary.sourcePath || secondary.sourcePath || '',
+    sourcePath: chosenSourcePath,
     imageUrl: primary.imageUrl || secondary.imageUrl || '',
     favorite: !!(primary.favorite || secondary.favorite),
     playStatus: primary.playStatus || secondary.playStatus || '',
@@ -331,6 +415,9 @@ function mergeScenarioRecords(baseSc, incSc, opts) {
     hoverImages: mergeUniqueArr(primary.hoverImages, secondary.hoverImages, x => String(x)),
     updatedAt: Math.max(pTs, sTs) || Date.now()
   };
+  if (primary.memo || secondary.memo) {
+    res.memo = pickRich(primary.memo, secondary.memo);
+  }
   if (Array.isArray(primary.imageCategories) || Array.isArray(secondary.imageCategories)) {
     const sCats = Array.isArray(secondary.imageCategories) && secondary.imageCategories.length ? sanitizeCats(secondary.imageCategories, DEFAULT_SCENARIO_CATS) : [];
     const pCats = Array.isArray(primary.imageCategories) && primary.imageCategories.length ? sanitizeCats(primary.imageCategories, DEFAULT_SCENARIO_CATS) : [];
@@ -373,8 +460,11 @@ function mergeScenarioRecords(baseSc, incSc, opts) {
 }
 if (typeof window !== 'undefined') {
   window.cleanseScenarioTitleExtras = cleanseScenarioTitleExtras;
+  window.cleanseTitleForSubtitleCheck = cleanseTitleForSubtitleCheck;
   window.getScenarioDedupKey = getScenarioDedupKey;
+  window.areSubtitleVariantTitles = areSubtitleVariantTitles;
   window.getScenarioSourcePathKey = getScenarioSourcePathKey;
+  window.isRealLocalSourcePath = isRealLocalSourcePath;
   window.areIndependentSourcePaths = areIndependentSourcePaths;
   window.canAutoMergeScenarios = canAutoMergeScenarios;
   window.mergeScenarioRecords = mergeScenarioRecords;
